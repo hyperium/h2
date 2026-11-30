@@ -586,6 +586,59 @@ async fn push_request_between_data() {
     join(client, srv).await;
 }
 
+#[tokio::test]
+async fn goaway_retires_unflushed_push_promise() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        client
+            .assert_server_handshake_with_settings(frames::settings().initial_window_size(0))
+            .await;
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        client.recv_frame(frames::headers(1).response(200)).await;
+        client.send_frame(frames::go_away(0)).await;
+        client.send_frame(frames::window_update(1, 1)).await;
+        client.recv_frame(frames::data(1, b"x")).await;
+        client.recv_frame(frames::data(1, b"").eos()).await;
+        client.recv_frame(frames::go_away(1)).await;
+        client.recv_eof().await;
+    };
+
+    let srv = async move {
+        let mut srv = server::handshake(io).await.expect("handshake");
+        let (request, mut stream) = srv.next().await.unwrap().unwrap();
+        let rsp = http::Response::builder().status(200).body(()).unwrap();
+        let mut response = stream.send_response(rsp, false).unwrap();
+        response.send_data(Bytes::from_static(b"x"), false).unwrap();
+
+        let pushed_req = http::Request::builder()
+            .method("GET")
+            .uri("https://example.com/pushed")
+            .body(())
+            .unwrap();
+        let pushed_rsp = http::Response::builder().status(200).body(()).unwrap();
+        stream
+            .push_request(pushed_req)
+            .unwrap()
+            .send_response(pushed_rsp, true)
+            .unwrap();
+        response.send_data(Bytes::new(), true).unwrap();
+        drop(request);
+        drop(stream);
+        drop(response);
+        let _ = srv.next().await;
+    };
+
+    join(client, srv).await;
+}
+
 #[test]
 #[ignore]
 fn accept_with_pending_connections_after_socket_close() {}

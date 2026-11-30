@@ -320,7 +320,7 @@ impl Counts {
         );
 
         if stream.is_closed() {
-            if !stream.is_pending_reset_expiration() {
+            if !stream.is_pending_reset_expiration() && !stream.is_pending_push {
                 stream.unlink();
             }
 
