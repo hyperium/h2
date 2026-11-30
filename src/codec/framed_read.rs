@@ -204,7 +204,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
             let is_end_headers = frame.is_end_headers();
 
             // Load the HPACK encoded headers
-            match frame.load_hpack(&mut payload, decoder.max_header_list_size, &mut decoder.hpack) {
+            match frame.load_hpack(&mut payload, decoder.max_header_list_size, &mut decoder.hpack, is_end_headers) {
                 Ok(_) => {},
                 Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {},
                 Err(frame::Error::MalformedMessage) => {
@@ -387,6 +387,7 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
                 &mut partial.buf,
                 decoder.max_header_list_size,
                 &mut decoder.hpack,
+                is_end_headers,
             ) {
                 Ok(_) => {}
                 Err(frame::Error::Hpack(hpack::DecoderError::NeedMore(_))) if !is_end_headers => {}
@@ -487,10 +488,15 @@ impl Continuable {
         src: &mut BytesMut,
         max_header_list_size: usize,
         decoder: &mut hpack::Decoder,
+        end_headers: bool,
     ) -> Result<(), frame::Error> {
         match *self {
-            Continuable::Headers(ref mut h) => h.load_hpack(src, max_header_list_size, decoder),
-            Continuable::PushPromise(ref mut p) => p.load_hpack(src, max_header_list_size, decoder),
+            Continuable::Headers(ref mut h) => {
+                h.load_hpack(src, max_header_list_size, decoder, end_headers)
+            }
+            Continuable::PushPromise(ref mut p) => {
+                p.load_hpack(src, max_header_list_size, decoder, end_headers)
+            }
         }
     }
 }
