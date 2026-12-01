@@ -1,6 +1,8 @@
 use super::{header::BytesStr, huffman, Header};
 use crate::frame;
 
+use crate::wipe::{self, WipingBuf};
+
 use bytes::{Buf, Bytes, BytesMut};
 use http::header;
 use http::method::{self, Method};
@@ -19,7 +21,9 @@ pub struct Decoder {
     max_size_update: Option<usize>,
     last_max_update: usize,
     table: Table,
-    buffer: BytesMut,
+    // Scratch for Huffman-decoded strings. Each string is moved out by `wipe::hold`,
+    // which (with the `zeroize` feature) wipes it here.
+    buffer: WipingBuf,
 }
 
 /// Represents all errors that can be encountered while performing the decoding
@@ -158,7 +162,7 @@ impl Decoder {
             max_size_update: None,
             last_max_update: size,
             table: Table::new(size),
-            buffer: BytesMut::with_capacity(4096),
+            buffer: WipingBuf::with_capacity(4096),
         }
     }
 
@@ -338,7 +342,7 @@ impl Decoder {
                 huffman::decode(raw, &mut self.buffer).map(|buf| StringMarker {
                     offset,
                     len,
-                    string: Some(BytesMut::freeze(buf)),
+                    string: Some(wipe::hold(WipingBuf::from(buf))),
                 })
             };
 
@@ -464,12 +468,15 @@ fn peek_u8<B: Buf>(buf: &B) -> Option<u8> {
     }
 }
 
+/// Takes the `n` bytes at the cursor out of the header block, held in a wiping block. Everything
+/// consumed up to them (representations, indexes, lengths, Huffman-coded strings) and the bytes
+/// themselves are wiped in the header block as they leave it.
 fn take(buf: &mut Cursor<&mut BytesMut>, n: usize) -> Bytes {
     let pos = buf.position() as usize;
-    let mut head = buf.get_mut().split_to(pos + n);
+    let mut head = WipingBuf::from(buf.get_mut().split_to(pos + n));
     buf.set_position(0);
     head.advance(pos);
-    head.freeze()
+    wipe::hold(head)
 }
 
 impl StringMarker {

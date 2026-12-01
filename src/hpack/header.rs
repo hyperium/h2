@@ -96,7 +96,7 @@ impl Header {
         } else {
             // HTTP/2 requires lower case header names
             let name = HeaderName::from_lowercase(&name)?;
-            let value = HeaderValue::from_bytes(&value)?;
+            let value = field_value(value)?;
 
             Ok(Header::Field { name, value })
         }
@@ -226,12 +226,29 @@ impl From<Header> for Header<Option<HeaderName>> {
     }
 }
 
+/// Makes a decoded field value into a `HeaderValue`.
+///
+/// With the `zeroize` feature, the value already sits in its own block that is
+/// wiped when freed, so it is kept there rather than copied into a fresh
+/// allocation that would be freed unwiped.
+#[cfg(feature = "zeroize")]
+fn field_value(value: Bytes) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    HeaderValue::from_maybe_shared(value)
+}
+
+/// Makes a decoded field value into a `HeaderValue`, copying it out of the
+/// header block.
+#[cfg(not(feature = "zeroize"))]
+fn field_value(value: Bytes) -> Result<HeaderValue, http::header::InvalidHeaderValue> {
+    HeaderValue::from_bytes(&value)
+}
+
 impl<'a> Name<'a> {
     pub fn into_entry(self, value: Bytes) -> Result<Header, DecoderError> {
         match self {
             Name::Field(name) => Ok(Header::Field {
                 name: name.clone(),
-                value: HeaderValue::from_bytes(&value)?,
+                value: field_value(value)?,
             }),
             Name::Authority => Ok(Header::Authority(BytesStr::try_from(value)?)),
             Name::Method => Ok(Header::Method(Method::from_bytes(&value)?)),

@@ -69,6 +69,11 @@ jobs:
       - name: Run integration tests
         run: cargo test -p h2-tests
 
+      - name: Run tests with zeroize
+        run: |
+          cargo test --features zeroize
+          cargo test -p h2-tests --features h2/zeroize
+
       - name: Run h2spec
         run: ./ci/h2spec.sh
         if: matrix.rust == 'stable'
@@ -119,9 +124,11 @@ jobs:
           cargo update --package tracing-subscriber --precise 0.3.19
           cargo update --package tracing-core --precise 0.1.33
           cargo update --package itoa --precise 1.0.15
+          cargo update --package zeroize --precise 1.8.2
 
 
       - run: cargo check -p h2
+      - run: cargo check -p h2 --features zeroize
 
   minimal-versions:
     runs-on: ubuntu-latest

@@ -29,6 +29,11 @@ stream = []
 # depends on this feature.
 unstable = []
 
+# Overwrites bytes received from the peer (frames, header blocks, header
+# values, DATA payloads) before their memory is returned to the allocator.
+# Costs one extra copy of each DATA payload and header value.
+zeroize = ["dep:zeroize"]
+
 [workspace]
 members = [
     "tests/h2-fuzz",
@@ -42,14 +47,15 @@ members = [
 atomic-waker = "1.0.0"
 futures-core = { version = "0.3", default-features = false }
 futures-sink = { version = "0.3", default-features = false }
-tokio-util = { version = "0.7.1", features = ["codec", "io"] }
+tokio-util = { version = "0.7.1", features = ["io"] }
 tokio = { version = "1", features = ["io-util"] }
-bytes = "1"
+bytes = "1.9"
 http = "1.1"
 tracing = { version = "0.1.35", default-features = false, features = ["std"] }
 fnv = "1.0.5"
 slab = "0.4.2"
 indexmap = { version = "2", features = ["std"] }
+zeroize = { version = "1.5", default-features = false, optional = true }
 
 [dev-dependencies]
 
