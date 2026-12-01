@@ -30,6 +30,12 @@ pub struct FramedWrite<T, B> {
 
 #[derive(Debug)]
 struct Encoder<B> {
+    /// The label sink, when the connection labels its output.
+    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+    /// The header block being continued ends its stream.
+    continuation_end: bool,
+    /// How a header frame's payload was placed when it holds sealed values (else empty, no memory).
+    segments: Vec<crate::serialization::Segment>,
     /// HPACK encoder
     hpack: hpack::Encoder,
 
@@ -92,6 +98,9 @@ where
             inner,
             final_flush_done: false,
             encoder: Encoder {
+                labels: None,
+                continuation_end: false,
+                segments: Vec::new(),
                 hpack: hpack::Encoder::default(),
                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
                 next: None,
@@ -196,6 +205,31 @@ impl<B> Encoder<B>
 where
     B: Buf,
 {
+    /// States the labels of one header frame just encoded for `wire`: the buffer grew from `before`.
+    /// With sealed values the frame's payload is runs of encoded bytes around the sealed places.
+    fn label_header_frame(&mut self, wire: u32, before: usize) {
+        // `match`, not `let ... else`: the MSRV is 1.63.
+        let labels = match &self.labels {
+            Some(labels) => labels,
+            None => {
+                self.segments.clear();
+                return;
+            }
+        };
+        if self.segments.is_empty() {
+            labels.span(wire, false, self.buf.get_ref().len() - before);
+            return;
+        }
+        for segment in self.segments.drain(..) {
+            match segment {
+                crate::serialization::Segment::Bytes(len) => labels.span(wire, false, len),
+                crate::serialization::Segment::Sealed { slot, offset, len } => {
+                    labels.sealed(wire, slot, offset, len)
+                }
+            }
+        }
+    }
+
     fn unset_frame(&mut self) -> ControlFlow {
         // Clear internal buffer
         self.buf.set_position(0);
@@ -209,10 +243,22 @@ where
                 ControlFlow::Break
             }
             Some(Next::Continuation(frame)) => {
+                let wire: u32 = frame.stream_id().into();
+
                 // Buffer the continuation frame, then try to write again
                 let mut buf = limited_write_buf!(self);
-                if let Some(continuation) = frame.encode(&mut buf) {
+                if let Some(continuation) = frame.encode(&mut buf, &mut self.segments) {
                     self.next = Some(Next::Continuation(continuation));
+                }
+                // The buffer was cleared above: the frame is all of it.
+                self.label_header_frame(wire, 0);
+                if self.next.is_none() {
+                    if self.continuation_end {
+                        if let Some(labels) = &self.labels {
+                            labels.end(wire, None);
+                        }
+                    }
+                    self.continuation_end = false;
                 }
                 ControlFlow::Continue
             }
@@ -228,6 +274,30 @@ where
 
         tracing::debug!(frame = ?item, "send");
 
+        // The label of this frame: its wire stream for the frames that are part of a message (HEADERS,
+        // DATA, RST_STREAM, PUSH_PROMISE), the connection for every other.
+        let before = self.buf.get_ref().len();
+        let mut wire = 0u32;
+        let mut ending = false;
+        let mut payload = None;
+        let mut reset = None;
+        match &item {
+            Frame::Data(frame) => {
+                wire = frame.stream_id().into();
+                ending = frame.is_end_stream();
+                payload = Some(frame.payload().remaining());
+            }
+            Frame::Headers(frame) => {
+                wire = frame.stream_id().into();
+                ending = frame.is_end_stream();
+            }
+            Frame::PushPromise(frame) => wire = frame.stream_id().into(),
+            Frame::Reset(frame) => {
+                wire = frame.stream_id().into();
+                reset = Some(u32::from(frame.reason()));
+            }
+            _ => {}
+        }
         match item {
             Frame::Data(mut v) => {
                 // Ensure that the payload is not greater than the max frame.
@@ -263,7 +333,8 @@ where
             }
             Frame::Headers(v) => {
                 let mut buf = limited_write_buf!(self);
-                if let Some(continuation) = v.encode(&mut self.hpack, &mut buf) {
+                if let Some(continuation) = v.encode(&mut self.hpack, &mut buf, &mut self.segments)
+                {
                     self.next = Some(Next::Continuation(continuation));
                 }
             }
@@ -302,7 +373,30 @@ where
                 tracing::trace!(rem = self.buf.remaining(), "encoded reset");
             }
         }
-
+        // A DATA frame is whole here even when its payload is chained (written after the buffer); a
+        // header block may continue in CONTINUATION frames, and ends its stream only with the last.
+        let done = self.next.is_none() || payload.is_some();
+        if let Some(len) = payload {
+            if let Some(labels) = &self.labels {
+                labels.span(wire, false, frame::HEADER_LEN);
+                if len != 0 {
+                    labels.span(wire, true, len);
+                }
+                if ending {
+                    labels.end(wire, None);
+                }
+            }
+        } else {
+            self.label_header_frame(wire, before);
+            if let Some(labels) = &self.labels {
+                if let Some(reason) = reset {
+                    labels.end(wire, Some(reason));
+                } else if ending && done {
+                    labels.end(wire, None);
+                }
+            }
+        }
+        self.continuation_end = ending && !done;
         Ok(())
     }
 
@@ -327,6 +421,17 @@ impl<B> Encoder<B> {
 }
 
 impl<T, B> FramedWrite<T, B> {
+    /// Labels every frame this connection encodes. `seal`: sensitive header values and marked path
+    /// places are sealed (a client; a server writes every value it is given).
+    pub(crate) fn set_labels(
+        &mut self,
+        labels: std::sync::Arc<dyn crate::serialization::Labels>,
+        seal: bool,
+    ) {
+        self.encoder.labels = Some(labels);
+        self.encoder.hpack.seal.on = seal;
+    }
+
     /// Returns the max frame size that can be sent
     pub fn max_frame_size(&self) -> usize {
         self.encoder.max_frame_size()
@@ -374,5 +479,123 @@ mod unstable {
         pub fn get_ref(&self) -> &T {
             &self.inner
         }
+    }
+}
+
+#[cfg(test)]
+mod serialization_tests {
+    use super::*;
+    use crate::serialization::Labels;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    struct Capture(Mutex<Vec<String>>);
+    impl Labels for Capture {
+        fn span(&self, wire: u32, payload: bool, len: usize) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("span {wire} {payload} {len}"));
+        }
+        fn sealed(&self, wire: u32, slot: u32, offset: u32, len: u32) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("sealed {wire} {slot} {offset} {len}"));
+        }
+        fn end(&self, wire: u32, failed: Option<u32>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("end {wire} {failed:?}"));
+        }
+    }
+
+    fn writer(seal: bool) -> (FramedWrite<tokio::io::Sink, bytes::Bytes>, Arc<Capture>) {
+        let capture = Arc::new(Capture::default());
+        let mut writer = FramedWrite::new(tokio::io::sink());
+        writer.set_labels(capture.clone(), seal);
+        (writer, capture)
+    }
+
+    #[test]
+    fn a_data_frame_is_a_control_head_then_payload_and_its_end_stream_ends_the_stream() {
+        let (mut writer, capture) = writer(false);
+        let mut data = frame::Data::new(3.into(), bytes::Bytes::from_static(b"hello"));
+        data.set_end_stream(true);
+        writer.buffer(Frame::Data(data)).unwrap();
+        assert_eq!(
+            *capture.0.lock().unwrap(),
+            ["span 3 false 9", "span 3 true 5", "end 3 None"]
+        );
+    }
+
+    #[test]
+    fn a_reset_ends_its_stream_failed_and_connection_frames_are_stream_zero() {
+        let (mut writer, capture) = writer(false);
+        writer
+            .buffer(Frame::Reset(frame::Reset::new(
+                5.into(),
+                crate::Reason::CANCEL,
+            )))
+            .unwrap();
+        writer
+            .buffer(Frame::Ping(frame::Ping::new([0; 8])))
+            .unwrap();
+        assert_eq!(
+            *capture.0.lock().unwrap(),
+            ["span 5 false 13", "end 5 Some(8)", "span 0 false 17"]
+        );
+    }
+
+    #[test]
+    fn a_sensitive_value_on_a_sealing_connection_is_never_encoded_and_the_frame_length_counts_it() {
+        let (mut writer, capture) = writer(true);
+        let mut fields = http::HeaderMap::new();
+        let mut secret = http::HeaderValue::from_static("xxxxxxxxxxxxxxxx");
+        secret.set_sensitive(true);
+        fields.insert("authorization", secret);
+        let pseudo = frame::Pseudo::request(
+            http::Method::GET,
+            http::Uri::from_static("https://example.test/v1"),
+            None,
+        );
+        let headers = frame::Headers::new(1.into(), pseudo, fields);
+        writer.buffer(Frame::Headers(headers)).unwrap();
+        let seen = capture.0.lock().unwrap().clone();
+        // Control bytes, the 16 sealed bytes of slot 0, and nothing after them (the value is last).
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].starts_with("span 1 false "));
+        assert_eq!(seen[1], "sealed 1 0 0 16");
+        let encoded = writer.encoder.buf.get_ref();
+        let stated = u32::from_be_bytes([0, encoded[0], encoded[1], encoded[2]]) as usize;
+        assert_eq!(stated, encoded.len() - frame::HEADER_LEN + 16);
+        assert!(!encoded.windows(4).any(|w| w == b"xxxx"));
+    }
+
+    #[test]
+    fn sealed_path_places_are_never_encoded() {
+        let (mut writer, capture) = writer(true);
+        let pseudo = frame::Pseudo::request(
+            http::Method::GET,
+            http::Uri::from_static("https://example.test/v1/KEYKEYKEY/items"),
+            None,
+        );
+        let mut headers = frame::Headers::new(1.into(), pseudo, http::HeaderMap::new());
+        headers.set_sealed_path(vec![(4, 9)]);
+        headers.set_end_stream();
+        writer.buffer(Frame::Headers(headers)).unwrap();
+        let seen = capture.0.lock().unwrap().clone();
+        // Encoded bytes up to the sealed place, the 9 sealed bytes of slot 0,
+        // the rest of the path, then the end of the stream.
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen[0].starts_with("span 1 false "));
+        assert_eq!(seen[1], "sealed 1 0 0 9");
+        assert_eq!(seen[2], "span 1 false 6");
+        assert_eq!(seen[3], "end 1 None");
+        let encoded = writer.encoder.buf.get_ref();
+        let stated = u32::from_be_bytes([0, encoded[0], encoded[1], encoded[2]]) as usize;
+        assert_eq!(stated, encoded.len() - frame::HEADER_LEN + 9);
+        assert!(!encoded.windows(3).any(|w| w == b"KEY"));
     }
 }

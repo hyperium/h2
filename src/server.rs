@@ -234,6 +234,9 @@ pub struct Connection<T, B: Buf> {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Builder {
+    /// The label sink, when the connection labels its output.
+    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+
     /// Time to keep locally reset streams around before reaping.
     reset_stream_duration: Duration,
 
@@ -387,6 +390,10 @@ where
 
         // Create the codec.
         let mut codec = Codec::new(io);
+        // A server writes every header value it is given: nothing is sealed.
+        if let Some(labels) = &builder.labels {
+            codec.set_labels(labels.clone(), false);
+        }
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
@@ -628,6 +635,19 @@ where
 // ===== impl Builder =====
 
 impl Builder {
+    /// Reports every byte this connection encodes to `labels`, under the
+    /// identifier of the stream it belongs to.
+    ///
+    /// A server never seals values. See the
+    /// [`serialization`](crate::serialization) module.
+    pub fn labels(
+        &mut self,
+        labels: std::sync::Arc<dyn crate::serialization::Labels>,
+    ) -> &mut Self {
+        self.labels = Some(labels);
+        self
+    }
+
     /// Returns a new server builder instance initialized with default
     /// configuration values.
     ///
@@ -655,6 +675,7 @@ impl Builder {
     /// ```
     pub fn new() -> Builder {
         Builder {
+            labels: None,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             reset_stream_max: None,
             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,

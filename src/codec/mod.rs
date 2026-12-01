@@ -59,6 +59,14 @@ where
 }
 
 impl<T, B> Codec<T, B> {
+    pub(crate) fn set_labels(
+        &mut self,
+        labels: std::sync::Arc<dyn crate::serialization::Labels>,
+        seal: bool,
+    ) {
+        self.framed_write().set_labels(labels, seal);
+    }
+
     /// Updates the max received frame size.
     ///
     /// The change takes effect the next time a frame is decoded. In other
