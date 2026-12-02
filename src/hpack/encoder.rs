@@ -1,4 +1,4 @@
-use super::table::{Index, Table};
+use super::table::{index_static, Index, Table};
 use super::{huffman, Header};
 
 use bytes::{BufMut, BytesMut};
@@ -8,7 +8,7 @@ const DEFAULT_MAX_ALLOWED_SIZE: usize = 4 * 1024;
 
 #[derive(Debug)]
 pub struct Encoder {
-    table: Table,
+    pub(super) table: Table,
     max_allowed_size: usize,
     size_update: Option<SizeUpdate>,
     /// Reusable buffer for the encoded header block of a single frame.
@@ -111,6 +111,20 @@ impl Encoder {
 
         for header in headers {
             match header.reify() {
+                // Sensitive headers must be emitted as never-indexed literals
+                // and must never participate in the dynamic table.
+                Ok(header) if header.is_sensitive() => {
+                    let last = Index::NotIndexed(header.clone());
+                    match index_static(&header) {
+                        Some((idx, _)) => encode_int(idx, 4, 0b0001_0000, dst),
+                        None => {
+                            dst.put_u8(0b0001_0000);
+                            encode_str(header.name().as_slice(), dst);
+                        }
+                    }
+                    encode_str(header.value_slice(), dst);
+                    last_index = Some(last);
+                }
                 // The header has an associated name. In which case, try to
                 // index it in the table.
                 Ok(header) => {
@@ -533,9 +547,12 @@ mod test {
         };
         let res = encode(&mut encoder, vec![header]);
 
-        assert_eq!(&[0b11111, 47], &res[..2]);
-        assert_eq!(0x80 | 4, res[2]);
-        assert_eq!("12345", huff_decode(&res[3..]));
+        assert_eq!(res[0], 0b10000);
+        let name_len = (res[1] & 0x7f) as usize;
+        assert_eq!("my-password", huff_decode(&res[2..2 + name_len]));
+        let value_len_idx = 2 + name_len;
+        assert_eq!(0x80 | 4, res[value_len_idx]);
+        assert_eq!("12345", huff_decode(&res[value_len_idx + 1..]));
     }
 
     #[test]
@@ -553,12 +570,139 @@ mod test {
             value,
         };
         let res = encode(&mut encoder, vec![sensitive]);
-        assert!(
-            res.starts_with(&[0b0001_1111, 47]),
-            "sensitive dynamic match must be a never-indexed literal: {res:?}"
+        assert_eq!(
+            res[0], 0b0001_0000,
+            "sensitive dynamic match must be never-indexed: {res:?}"
         );
+        let name_len = (res[1] & 0x7f) as usize;
+        assert_eq!("my-password", huff_decode(&res[2..2 + name_len]));
         assert_eq!(&encode(&mut encoder, vec![public()])[..], &[0xbe]);
         assert_eq!(encoder.table.len(), 1);
+    }
+
+    #[test]
+    fn sensitive_headers_matching_static_entries_are_never_indexed() {
+        let mut encoder = Encoder::default();
+
+        let mut value = HeaderValue::from_static("gzip, deflate");
+        value.set_sensitive(true);
+        let field = Header::Field {
+            name: Some(HeaderName::from_static("accept-encoding")),
+            value,
+        };
+        let encoded = encode(&mut encoder, vec![field]);
+        assert_eq!(&encoded[..2], &[0x1f, 0x01]);
+        assert_eq!(encoder.table.len(), 0);
+
+        let path = Header::PathSensitive(super::super::header::BytesStr::from_static("/"));
+        let encoded = encode(&mut encoder, vec![path]);
+        assert_eq!(encoded[0], 0x14);
+        assert_eq!(encoder.table.len(), 0);
+    }
+
+    #[test]
+    fn test_sensitive_header_does_not_preserve_index_for_nameless_header() {
+        use std::{io::Cursor, ops::ControlFlow};
+
+        let mut first = HeaderValue::from_static("token-one");
+        first.set_sensitive(true);
+        let mut second = HeaderValue::from_static("token-two");
+        second.set_sensitive(true);
+
+        let headers = vec![
+            Header::Field {
+                name: Some(HeaderName::from_static("authorization")),
+                value: first,
+            },
+            Header::Field {
+                name: None,
+                value: second,
+            },
+        ];
+
+        let mut encoder = Encoder::new(4096, 4096);
+        let mut encoded = BytesMut::new();
+        encoder.encode(headers, &mut encoded);
+        assert_eq!(encoder.table.len(), 0);
+
+        let mut decoder = super::super::Decoder::new(4096);
+        let mut cursor = Cursor::new(&mut encoded);
+        let mut decoded = Vec::new();
+        decoder
+            .decode(&mut cursor, |header| {
+                decoded.push(header);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(decoded.len(), 2);
+        for (header, expected) in decoded.iter().zip(["token-one", "token-two"]) {
+            match header {
+                Header::Field {
+                    name: field_name,
+                    value,
+                } => {
+                    assert_eq!(field_name, "authorization");
+                    assert_eq!(value, expected);
+                    assert!(value.is_sensitive());
+                }
+                other => panic!("expected field, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_sensitive_header_followed_by_non_sensitive_nameless_header() {
+        use std::{io::Cursor, ops::ControlFlow};
+
+        let mut first = HeaderValue::from_static("token-one");
+        first.set_sensitive(true);
+        let second = HeaderValue::from_static("public-value");
+        let headers = vec![
+            Header::Field {
+                name: Some(HeaderName::from_static("authorization")),
+                value: first,
+            },
+            Header::Field {
+                name: None,
+                value: second,
+            },
+        ];
+
+        let mut encoder = Encoder::new(4096, 4096);
+        let mut encoded = BytesMut::new();
+        encoder.encode(headers, &mut encoded);
+        assert_eq!(encoder.table.len(), 0);
+
+        let mut decoder = super::super::Decoder::new(4096);
+        let mut cursor = Cursor::new(&mut encoded);
+        let mut decoded = Vec::new();
+        decoder
+            .decode(&mut cursor, |header| {
+                decoded.push(header);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(decoded.len(), 2);
+        match (&decoded[0], &decoded[1]) {
+            (
+                Header::Field {
+                    name: first_name,
+                    value: first_value,
+                },
+                Header::Field {
+                    name: second_name,
+                    value: second_value,
+                },
+            ) => {
+                assert_eq!(first_name, "authorization");
+                assert!(first_value.is_sensitive());
+                assert_eq!(first_value, "token-one");
+                assert_eq!(second_name, "authorization");
+                assert!(!second_value.is_sensitive());
+                assert_eq!(second_value, "public-value");
+            }
+            other => panic!("expected two fields, got {other:?}"),
+        }
     }
 
     #[test]

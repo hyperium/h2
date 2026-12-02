@@ -272,6 +272,10 @@ where
         use http::Method;
 
         let protocol = request.extensions_mut().remove::<Protocol>();
+        let sensitive_pseudo_headers = request
+            .extensions_mut()
+            .remove::<client::SensitivePseudoHeaders>()
+            .unwrap_or_default();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -320,8 +324,13 @@ where
         }
 
         // Convert the message
-        let headers =
-            client::Peer::convert_send_message(stream_id, request, protocol, end_of_stream)?;
+        let headers = client::Peer::convert_send_message(
+            stream_id,
+            request,
+            protocol,
+            sensitive_pseudo_headers,
+            end_of_stream,
+        )?;
 
         let mut stream = me.store.insert(stream.id, stream);
 

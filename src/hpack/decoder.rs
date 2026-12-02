@@ -212,7 +212,7 @@ impl Decoder {
                 LiteralWithIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithIndexing");
                     can_resize = false;
-                    let entry = self.decode_literal(src, true)?;
+                    let entry = self.decode_literal(src, true, false)?;
 
                     // Insert the header into the table
                     self.table.insert(entry.clone());
@@ -225,7 +225,7 @@ impl Decoder {
                 LiteralWithoutIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithoutIndexing");
                     can_resize = false;
-                    let entry = self.decode_literal(src, false)?;
+                    let entry = self.decode_literal(src, false, false)?;
                     consume(src);
                     if f(entry).is_break() {
                         break;
@@ -234,10 +234,8 @@ impl Decoder {
                 LiteralNeverIndexed => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralNeverIndexed");
                     can_resize = false;
-                    let entry = self.decode_literal(src, false)?;
+                    let entry = self.decode_literal(src, false, true)?;
                     consume(src);
-
-                    // TODO: Track that this should never be indexed
 
                     if f(entry).is_break() {
                         break;
@@ -286,6 +284,7 @@ impl Decoder {
         &mut self,
         buf: &mut Cursor<&mut BytesMut>,
         index: bool,
+        sensitive: bool,
     ) -> Result<Header, DecoderError> {
         let prefix = if index { 6 } else { 4 };
 
@@ -301,12 +300,12 @@ impl Decoder {
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = value_marker.consume(buf);
-            Header::new(name, value)
+            Header::new(name, value, sensitive)
         } else {
             let e = self.table.get(table_idx)?;
             let value = self.decode_string(buf)?;
 
-            e.name().into_entry(value)
+            e.name().into_entry(value, sensitive)
         }
     }
 
@@ -838,6 +837,192 @@ pub fn get_static(idx: usize) -> Header {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::hpack::header::Name;
+    use bytes::BufMut;
+
+    #[test]
+    fn test_sensitive_pseudo_headers_creation() {
+        let authority = Header::new(
+            Bytes::from_static(b":authority"),
+            Bytes::from_static(b"example.com"),
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(authority, Header::AuthoritySensitive(value) if value.as_str() == "example.com")
+        );
+
+        let path = Header::new(
+            Bytes::from_static(b":path"),
+            Bytes::from_static(b"/secret-path"),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(path, Header::PathSensitive(value) if value.as_str() == "/secret-path"));
+    }
+
+    #[test]
+    fn test_header_ref_sensitivity_check() {
+        let sensitive = Header::new(
+            Bytes::from_static(b":authority"),
+            Bytes::from_static(b"secure.local"),
+            true,
+        )
+        .unwrap();
+        let normal = Header::new(
+            Bytes::from_static(b":authority"),
+            Bytes::from_static(b"secure.local"),
+            false,
+        )
+        .unwrap();
+        assert!(sensitive.is_sensitive());
+        assert!(!normal.is_sensitive());
+    }
+
+    #[test]
+    fn test_non_sensitive_pseudo_headers_default() {
+        assert!(matches!(
+            Header::new(
+                Bytes::from_static(b":authority"),
+                Bytes::from_static(b"api.example.com"),
+                false
+            )
+            .unwrap(),
+            Header::Authority(value) if value.as_str() == "api.example.com"
+        ));
+        assert!(matches!(
+            Header::new(
+                Bytes::from_static(b":path"),
+                Bytes::from_static(b"/healthz"),
+                false
+            )
+            .unwrap(),
+            Header::Path(value) if value.as_str() == "/healthz"
+        ));
+    }
+
+    #[test]
+    fn test_field_header_sensitivity_flag() {
+        let sensitive = Header::new(
+            Bytes::from_static(b"authorization"),
+            Bytes::from_static(b"Bearer token123"),
+            true,
+        )
+        .unwrap();
+        let normal = Header::new(
+            Bytes::from_static(b"authorization"),
+            Bytes::from_static(b"Bearer token123"),
+            false,
+        )
+        .unwrap();
+        assert!(sensitive.is_sensitive());
+        assert!(!normal.is_sensitive());
+    }
+
+    #[test]
+    fn test_invalid_pseudo_header_error() {
+        assert_eq!(
+            Header::new(
+                Bytes::from_static(b":unknown"),
+                Bytes::from_static(b"value"),
+                false
+            ),
+            Err(DecoderError::InvalidPseudoheader)
+        );
+    }
+
+    #[test]
+    fn test_header_ref_length_calculation() {
+        let authority = Header::new(
+            Bytes::from_static(b":authority"),
+            Bytes::from_static(b"example.com"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(authority.len(), 32 + 10 + 11);
+
+        let path =
+            Header::new(Bytes::from_static(b":path"), Bytes::from_static(b"/"), true).unwrap();
+        assert_eq!(path.len(), 32 + 5 + 1);
+    }
+
+    #[test]
+    fn test_header_ref_name_mapping() {
+        let authority = Header::new(
+            Bytes::from_static(b":authority"),
+            Bytes::from_static(b"example.com"),
+            true,
+        )
+        .unwrap();
+        let path = Header::new(
+            Bytes::from_static(b":path"),
+            Bytes::from_static(b"/private"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(authority.name(), Name::Authority);
+        assert_eq!(path.name(), Name::Path);
+    }
+
+    #[test]
+    fn test_header_ref_cloning_to_owned() {
+        let original = Header::new(
+            Bytes::from_static(b":authority"),
+            Bytes::from_static(b"auth.local"),
+            true,
+        )
+        .unwrap();
+        let optional_name: Header<Option<http::HeaderName>> = (&original).to_owned().into();
+        let cloned = optional_name.reify().unwrap();
+        assert!(
+            matches!(cloned, Header::AuthoritySensitive(value) if value.as_str() == "auth.local")
+        );
+    }
+
+    #[test]
+    fn test_decoder_decode_literal_with_sensitivity_all_cases() {
+        let cases: &[(u8, &[u8], &[u8], bool)] = &[
+            (0x40, b":authority", b"localhost", false),
+            (0x00, b":authority", b"localhost", false),
+            (0x10, b":authority", b"secure.local", true),
+            (0x40, b":path", b"/index.html", false),
+            (0x00, b":path", b"/index.html", false),
+            (0x10, b":path", b"/secret-doc", true),
+            (0x40, b"x-custom-header", b"standard-value", false),
+            (0x00, b"x-custom-header", b"standard-value", false),
+            (0x10, b"authorization", b"Bearer secret-token", true),
+        ];
+
+        for &(prefix, name, value, sensitive) in cases {
+            let mut raw = BytesMut::new();
+            raw.put_u8(prefix);
+            raw.put_u8(name.len() as u8);
+            raw.extend_from_slice(name);
+            raw.put_u8(value.len() as u8);
+            raw.extend_from_slice(value);
+
+            let mut decoder = Decoder::new(4096);
+            let mut decoded = None;
+            decoder
+                .decode(&mut Cursor::new(&mut raw), |header| {
+                    decoded = Some(header);
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+
+            let header = decoded.expect("expected decoded header");
+            assert_eq!(header.is_sensitive(), sensitive, "prefix {prefix:#x}");
+            assert_eq!(header.value_slice(), value, "prefix {prefix:#x}");
+        }
+    }
+
+    #[test]
+    fn test_decoder_decode_underflow_error() {
+        let mut decoder = Decoder::new(4096);
+        let mut raw = BytesMut::from(&[0x40, 0xff][..]);
+        let result = decoder.decode(&mut Cursor::new(&mut raw), |_| ControlFlow::Continue(()));
+        assert!(matches!(result, Err(DecoderError::NeedMore(_))));
+    }
 
     #[test]
     fn test_peek_u8() {

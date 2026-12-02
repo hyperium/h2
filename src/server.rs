@@ -1668,6 +1668,17 @@ impl proto::Peer for Peer {
     ) -> Result<Self::Poll, Error> {
         use http::{uri, Version};
 
+        let sensitive_pseudo_headers = crate::client::SensitivePseudoHeaders {
+            authority: pseudo
+                .authority
+                .as_ref()
+                .map_or(false, |authority| authority.is_sensitive()),
+            path: pseudo
+                .path
+                .as_ref()
+                .map_or(false, |path| path.is_sensitive()),
+        };
+
         let mut b = Request::builder();
 
         macro_rules! malformed {
@@ -1707,7 +1718,8 @@ impl proto::Peer for Peer {
         // A request translated from HTTP/1 must not include the :authority
         // header
         if let Some(authority) = pseudo.authority {
-            let maybe_authority = uri::Authority::from_maybe_shared(authority.clone().into_inner());
+            let maybe_authority =
+                uri::Authority::from_maybe_shared(authority.as_ref().clone().into_inner());
             parts.authority = Some(maybe_authority.or_else(|why| {
                 malformed!(
                     "malformed headers: malformed authority ({:?}): {}",
@@ -1751,7 +1763,8 @@ impl proto::Peer for Peer {
                 malformed!("malformed headers: missing path");
             }
 
-            let maybe_path = uri::PathAndQuery::from_maybe_shared(path.clone().into_inner());
+            let maybe_path =
+                uri::PathAndQuery::from_maybe_shared(path.as_ref().clone().into_inner());
             parts.path_and_query = Some(maybe_path.or_else(|why| {
                 malformed!("malformed headers: malformed path ({:?}): {}", path, why,)
             })?);
@@ -1772,6 +1785,10 @@ impl proto::Peer for Peer {
         };
 
         *request.headers_mut() = fields;
+
+        if sensitive_pseudo_headers.authority || sensitive_pseudo_headers.path {
+            request.extensions_mut().insert(sensitive_pseudo_headers);
+        }
 
         Ok(request)
     }
