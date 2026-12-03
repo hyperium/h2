@@ -37,6 +37,86 @@ pub struct Headers {
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct HeadersFlag(u8);
 
+/// Represents whether a header value may be indexed by HPACK.
+///
+/// Marking a value sensitive encodes it as a "Literal Header Field Never
+/// Indexed" (RFC 7541 §6.2.3), which prevents it from entering the dynamic
+/// table and requires intermediaries to preserve the representation.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum Sensitive<T> {
+    /// A standard header value that may be indexed (RFC 7541 §6.2.1 / §6.2.2).
+    Normal(T),
+    /// A value that must be encoded as never-indexed.
+    Sensitive(T),
+}
+
+impl<T> Sensitive<T> {
+    /// Returns whether the value is marked as never-indexed.
+    pub fn is_sensitive(&self) -> bool {
+        matches!(self, Self::Sensitive(_))
+    }
+
+    /// Marks the value as sensitive (never-indexed).
+    #[must_use]
+    pub fn sensitive(self) -> Self {
+        match self {
+            Self::Normal(v) | Self::Sensitive(v) => Self::Sensitive(v),
+        }
+    }
+
+    /// Marks the value as normal and indexable.
+    #[must_use]
+    #[cfg(any(test, feature = "unstable"))]
+    pub fn normal(self) -> Self {
+        match self {
+            Self::Normal(v) | Self::Sensitive(v) => Self::Normal(v),
+        }
+    }
+}
+
+impl<T> AsRef<T> for Sensitive<T> {
+    fn as_ref(&self) -> &T {
+        match self {
+            Self::Normal(v) | Self::Sensitive(v) => v,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Sensitive<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Normal(v) | Self::Sensitive(v) => v,
+        }
+    }
+}
+
+impl<T: AsRef<str>> Sensitive<T> {
+    /// Returns the inner value as a string slice.
+    pub fn as_str(&self) -> &str {
+        self.as_ref().as_ref()
+    }
+}
+
+impl From<&str> for Sensitive<BytesStr> {
+    fn from(value: &str) -> Self {
+        Self::Normal(BytesStr::from(value))
+    }
+}
+
+impl<T: AsRef<str>> PartialEq<str> for Sensitive<T> {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl<T: AsRef<str>> PartialEq<&str> for Sensitive<T> {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
 #[derive(Eq, PartialEq)]
 pub struct PushPromise {
     /// The ID of the stream with which this frame is associated.
@@ -69,8 +149,10 @@ pub struct Pseudo {
     // Request
     pub method: Option<Method>,
     pub scheme: Option<BytesStr>,
-    pub authority: Option<BytesStr>,
-    pub path: Option<BytesStr>,
+    /// Request `:authority`, including its HPACK indexing sensitivity.
+    pub authority: Option<Sensitive<BytesStr>>,
+    /// Request `:path`, including its HPACK indexing sensitivity.
+    pub path: Option<Sensitive<BytesStr>>,
     pub protocol: Option<Protocol>,
 
     // Response
@@ -599,7 +681,7 @@ impl Pseudo {
             method: Some(method),
             scheme: None,
             authority: None,
-            path,
+            path: path.map(Sensitive::Normal),
             protocol,
             status: None,
         };
@@ -649,7 +731,7 @@ impl Pseudo {
     }
 
     pub fn set_authority(&mut self, authority: BytesStr) {
-        self.authority = Some(authority);
+        self.authority = Some(Sensitive::Normal(authority));
     }
 
     /// Whether it has status 1xx
@@ -741,11 +823,17 @@ impl Iterator for Iter {
             }
 
             if let Some(authority) = pseudo.authority.take() {
-                return Some(Authority(authority));
+                return Some(match authority {
+                    Sensitive::Normal(v) => Authority(v),
+                    Sensitive::Sensitive(v) => AuthoritySensitive(v),
+                });
             }
 
             if let Some(path) = pseudo.path.take() {
-                return Some(Path(path));
+                return Some(match path {
+                    Sensitive::Normal(v) => Path(v),
+                    Sensitive::Sensitive(v) => PathSensitive(v),
+                });
             }
 
             if let Some(protocol) = pseudo.protocol.take() {
@@ -943,10 +1031,12 @@ impl HeaderBlock {
                         state.is_over_size = true;
                     }
                 }
-                Authority(v) => set_pseudo!(authority, v),
+                Authority(v) => set_pseudo!(authority, Sensitive::Normal(v)),
+                AuthoritySensitive(v) => set_pseudo!(authority, Sensitive::Sensitive(v)),
                 Method(v) => set_pseudo!(method, v),
                 Scheme(v) => set_pseudo!(scheme, v),
-                Path(v) => set_pseudo!(path, v),
+                Path(v) => set_pseudo!(path, Sensitive::Normal(v)),
+                PathSensitive(v) => set_pseudo!(path, Sensitive::Sensitive(v)),
                 Protocol(v) => set_pseudo!(protocol, v),
                 Status(v) => set_pseudo!(status, v),
             }
@@ -994,6 +1084,180 @@ mod test {
     use super::*;
     use crate::frame;
     use crate::hpack::{huffman, Encoder};
+
+    #[test]
+    fn test_normal_is_not_sensitive() {
+        let normal = Sensitive::Normal(BytesStr::from_static("normal"));
+        assert!(!normal.is_sensitive());
+    }
+
+    #[test]
+    fn test_sensitive_is_sensitive() {
+        let sensitive = Sensitive::Sensitive(BytesStr::from_static("secret"));
+        assert!(sensitive.is_sensitive());
+    }
+
+    #[test]
+    fn test_sensitive_conversion() {
+        let sensitive = Sensitive::Normal(BytesStr::from_static("secret")).sensitive();
+        assert!(sensitive.is_sensitive());
+    }
+
+    #[test]
+    fn test_sensitive_conversion_is_idempotent() {
+        let sensitive = Sensitive::Sensitive(BytesStr::from_static("secret")).sensitive();
+        assert!(sensitive.is_sensitive());
+        assert_eq!(sensitive.as_str(), "secret");
+    }
+
+    #[test]
+    fn test_normal_conversion() {
+        let normal = Sensitive::Sensitive(BytesStr::from_static("secret")).normal();
+        assert!(!normal.is_sensitive());
+    }
+
+    #[test]
+    fn test_normal_conversion_is_idempotent() {
+        let normal = Sensitive::Normal(BytesStr::from_static("normal")).normal();
+        assert!(!normal.is_sensitive());
+        assert_eq!(normal.as_str(), "normal");
+    }
+
+    #[test]
+    fn test_as_ref() {
+        let normal = Sensitive::Normal(BytesStr::from_static("normal"));
+        let sensitive = Sensitive::Sensitive(BytesStr::from_static("secret"));
+        assert_eq!(normal.as_ref(), &BytesStr::from_static("normal"));
+        assert_eq!(sensitive.as_ref(), &BytesStr::from_static("secret"));
+    }
+
+    #[test]
+    fn test_deref() {
+        let normal = Sensitive::Normal(BytesStr::from_static("normal"));
+        let sensitive = Sensitive::Sensitive(BytesStr::from_static("secret"));
+        assert_eq!(&*normal, &BytesStr::from_static("normal"));
+        assert_eq!(&*sensitive, &BytesStr::from_static("secret"));
+    }
+
+    #[test]
+    fn test_from_str() {
+        let value: Sensitive<BytesStr> = "token".into();
+        assert!(!value.is_sensitive());
+        assert_eq!(value.as_ref(), &BytesStr::from_static("token"));
+    }
+
+    #[test]
+    fn test_partial_eq_str() {
+        let value = Sensitive::Normal(BytesStr::from_static("token"));
+        assert_eq!(value, "token");
+        assert_ne!(value, "other");
+    }
+
+    #[test]
+    fn test_equality() {
+        let normal1 = Sensitive::Normal(BytesStr::from_static("token"));
+        let normal2 = Sensitive::Normal(BytesStr::from_static("token"));
+        let sensitive = Sensitive::Sensitive(BytesStr::from_static("token"));
+        assert_eq!(normal1, normal2);
+        assert_ne!(normal1, sensitive);
+    }
+
+    #[test]
+    fn sensitive_pseudo_headers_preserve_sensitivity() {
+        let normal = Sensitive::Normal(BytesStr::from_static("/public"));
+        let sensitive = Sensitive::Sensitive(BytesStr::from_static("/private"));
+
+        assert!(!normal.is_sensitive());
+        assert!(sensitive.is_sensitive());
+        assert!(normal.sensitive().is_sensitive());
+        assert!(!sensitive.clone().normal().is_sensitive());
+
+        let pseudo = Pseudo {
+            authority: Some(Sensitive::Sensitive(BytesStr::from_static(
+                "private.example",
+            ))),
+            path: Some(sensitive),
+            ..Pseudo::default()
+        };
+
+        assert!(pseudo.authority.as_ref().unwrap().is_sensitive());
+        assert!(pseudo.path.as_ref().unwrap().is_sensitive());
+    }
+
+    #[test]
+    fn never_indexed_field_round_trips() {
+        let mut block = BytesMut::new();
+        block.extend_from_slice(&[0x82, 0x87, 0x84]);
+        block.extend_from_slice(b"\x10\x08x-secret\x02s1");
+        block.extend_from_slice(b"\x00\x07x-plain\x02p1");
+
+        let head = Head::new(
+            frame::Kind::Headers,
+            END_HEADERS | END_STREAM,
+            StreamId::from(1),
+        );
+        let payload = block;
+        let (mut headers, mut hpack_data) = Headers::load(head, payload, 0).unwrap();
+        headers
+            .load_hpack(
+                &mut hpack_data,
+                16_384,
+                &mut hpack::Decoder::new(4096),
+                true,
+            )
+            .unwrap();
+
+        let secret = headers.fields().get("x-secret").unwrap();
+        assert!(
+            secret.is_sensitive(),
+            "decoded fields: {:?}",
+            headers.fields()
+        );
+        assert_eq!(secret.as_bytes(), b"s1");
+
+        let plain = headers.fields().get("x-plain").unwrap();
+        assert!(
+            !plain.is_sensitive(),
+            "decoded fields: {:?}",
+            headers.fields()
+        );
+        assert_eq!(plain.as_bytes(), b"p1");
+
+        let mut encoder = hpack::Encoder::new(4096, 4096);
+        let mut dst = BytesMut::new();
+        let fields = headers.into_fields();
+        encoder.encode(
+            fields.iter().map(|(name, value)| hpack::Header::Field {
+                name: Some(name.clone()),
+                value: value.clone(),
+            }),
+            &mut dst,
+        );
+
+        let mut decoder = hpack::Decoder::new(4096);
+        let mut encoded = dst;
+        let mut cursor = std::io::Cursor::new(&mut encoded);
+        let mut secret_seen = false;
+        let mut plain_seen = false;
+        decoder
+            .decode(&mut cursor, |header| {
+                if let hpack::Header::Field { name, value } = header {
+                    if name == "x-secret" {
+                        assert!(value.is_sensitive());
+                        assert_eq!(value.as_bytes(), b"s1");
+                        secret_seen = true;
+                    } else if name == "x-plain" {
+                        assert!(!value.is_sensitive());
+                        assert_eq!(value.as_bytes(), b"p1");
+                        plain_seen = true;
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(secret_seen);
+        assert!(plain_seen);
+    }
 
     #[test]
     fn decoded_size_includes_all_fragments() {
@@ -1102,7 +1366,7 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitive::Normal(BytesStr::from_static("example.com:8443"))),
                 ..Default::default()
             }
         );
@@ -1115,7 +1379,7 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com").into(),
+                authority: Some(Sensitive::Normal(BytesStr::from_static("example.com"))),
                 ..Default::default()
             }
         );
@@ -1124,7 +1388,7 @@ mod test {
             Pseudo::request(Method::CONNECT, Uri::from_static("example.com:8443"), None),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitive::Normal(BytesStr::from_static("example.com:8443"))),
                 ..Default::default()
             }
         );
@@ -1145,9 +1409,9 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitive::Normal(BytesStr::from_static("example.com:8443"))),
                 scheme: BytesStr::from_static("https").into(),
-                path: BytesStr::from_static("/").into(),
+                path: Some(Sensitive::Normal(BytesStr::from_static("/"))),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1161,9 +1425,9 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitive::Normal(BytesStr::from_static("example.com:8443"))),
                 scheme: BytesStr::from_static("https").into(),
-                path: BytesStr::from_static("/test").into(),
+                path: Some(Sensitive::Normal(BytesStr::from_static("/test"))),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1177,9 +1441,9 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com").into(),
+                authority: Some(Sensitive::Normal(BytesStr::from_static("example.com"))),
                 scheme: BytesStr::from_static("http").into(),
-                path: BytesStr::from_static("/a/b/c").into(),
+                path: Some(Sensitive::Normal(BytesStr::from_static("/a/b/c"))),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1195,8 +1459,8 @@ mod test {
             Pseudo::request(Method::OPTIONS, Uri::from_static("example.com:8080"), None,),
             Pseudo {
                 method: Method::OPTIONS.into(),
-                authority: BytesStr::from_static("example.com:8080").into(),
-                path: BytesStr::from_static("*").into(),
+                authority: Some(Sensitive::Normal(BytesStr::from_static("example.com:8080"))),
+                path: Some(Sensitive::Normal(BytesStr::from_static("*"))),
                 ..Default::default()
             }
         );
@@ -1312,9 +1576,9 @@ mod test {
                 ),
                 Pseudo {
                     method: method.clone().into(),
-                    authority: BytesStr::from_static("example.com:8080").into(),
+                    authority: Some(Sensitive::Normal(BytesStr::from_static("example.com:8080"))),
                     scheme: BytesStr::from_static("http").into(),
-                    path: BytesStr::from_static("/").into(),
+                    path: Some(Sensitive::Normal(BytesStr::from_static("/"))),
                     ..Default::default()
                 }
             );
@@ -1326,9 +1590,9 @@ mod test {
                 ),
                 Pseudo {
                     method: method.into(),
-                    authority: BytesStr::from_static("example.com").into(),
+                    authority: Some(Sensitive::Normal(BytesStr::from_static("example.com"))),
                     scheme: BytesStr::from_static("https").into(),
-                    path: BytesStr::from_static("/a/b/c").into(),
+                    path: Some(Sensitive::Normal(BytesStr::from_static("/a/b/c"))),
                     ..Default::default()
                 }
             );

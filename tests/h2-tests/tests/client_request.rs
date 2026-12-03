@@ -597,7 +597,7 @@ async fn http_2_connect_request_omit_scheme_and_path_fields() {
             frames::headers(1)
                 .pseudo(frame::Pseudo {
                     method: Method::CONNECT.into(),
-                    authority: util::byte_str("tunnel.example.com:8443").into(),
+                    authority: Some(util::non_sensitive_byte_str("tunnel.example.com:8443")),
                     ..Default::default()
                 })
                 .eos(),
@@ -616,6 +616,68 @@ async fn http_2_connect_request_omit_scheme_and_path_fields() {
             .uri("https://tunnel.example.com:8443/")
             .body(())
             .unwrap();
+
+        let (response, _) = client.send_request(request, true).unwrap();
+        h2.drive(response).await.unwrap();
+    };
+
+    join(srv, h2).await;
+}
+
+#[tokio::test]
+async fn client_request_can_mark_authority_and_path_sensitive() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .pseudo(frame::Pseudo {
+                    method: Method::GET.into(),
+                    scheme: Some(util::byte_str("https")),
+                    authority: Some(util::sensitive_byte_str("example.com")),
+                    path: Some(util::non_sensitive_byte_str("/secret")),
+                    ..Default::default()
+                })
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        srv.recv_frame(
+            frames::headers(3)
+                .pseudo(frame::Pseudo {
+                    method: Method::GET.into(),
+                    scheme: Some(util::byte_str("https")),
+                    authority: Some(util::non_sensitive_byte_str("example.com")),
+                    path: Some(util::sensitive_byte_str("/secret")),
+                    ..Default::default()
+                })
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(3).response(200).eos()).await;
+    };
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::handshake(io).await.expect("handshake");
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/secret")
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(ext::SensitiveAuthority);
+
+        let (response, _) = client.send_request(request, true).unwrap();
+        h2.drive(response).await.unwrap();
+
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/secret")
+            .body(())
+            .unwrap();
+        request.extensions_mut().insert(ext::SensitivePath);
 
         let (response, _) = client.send_request(request, true).unwrap();
         h2.drive(response).await.unwrap();
@@ -1738,8 +1800,8 @@ async fn extended_connect_request() {
                 .pseudo(frame::Pseudo {
                     method: Method::CONNECT.into(),
                     scheme: util::byte_str("http").into(),
-                    authority: util::byte_str("bread").into(),
-                    path: util::byte_str("/baguette").into(),
+                    authority: Some(frame::Sensitive::Normal(util::byte_str("bread"))),
+                    path: Some(frame::Sensitive::Normal(util::byte_str("/baguette"))),
                     protocol: Protocol::from_static("the-bread-protocol").into(),
                     ..Default::default()
                 })

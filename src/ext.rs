@@ -53,3 +53,19 @@ impl fmt::Debug for Protocol {
         self.value.fmt(f)
     }
 }
+
+/// Marks a request's `:authority` pseudo-header as sensitive.
+///
+/// Insert this extension into a request to encode `:authority` as a
+/// never-indexed HPACK field. Server requests include it when `:authority`
+/// was received as never-indexed.
+#[derive(Clone, Debug)]
+pub struct SensitiveAuthority;
+
+/// Marks a request's `:path` pseudo-header as sensitive.
+///
+/// Insert this extension into a request to encode `:path` as a never-indexed
+/// HPACK field. Server requests include it when `:path` was received as
+/// never-indexed.
+#[derive(Clone, Debug)]
+pub struct SensitivePath;
