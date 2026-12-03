@@ -272,10 +272,14 @@ where
         use http::Method;
 
         let protocol = request.extensions_mut().remove::<Protocol>();
-        let sensitive_pseudo_headers = request
+        let sensitive_authority = request
             .extensions_mut()
-            .remove::<client::SensitivePseudoHeaders>()
-            .unwrap_or_default();
+            .remove::<crate::ext::SensitiveAuthority>()
+            .is_some();
+        let sensitive_path = request
+            .extensions_mut()
+            .remove::<crate::ext::SensitivePath>()
+            .is_some();
 
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
@@ -328,7 +332,8 @@ where
             stream_id,
             request,
             protocol,
-            sensitive_pseudo_headers,
+            sensitive_authority,
+            sensitive_path,
             end_of_stream,
         )?;
 

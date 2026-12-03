@@ -667,12 +667,7 @@ async fn client_request_can_mark_authority_and_path_sensitive() {
             .uri("https://example.com/secret")
             .body(())
             .unwrap();
-        request
-            .extensions_mut()
-            .insert(client::SensitivePseudoHeaders {
-                authority: true,
-                path: false,
-            });
+        request.extensions_mut().insert(ext::SensitiveAuthority);
 
         let (response, _) = client.send_request(request, true).unwrap();
         h2.drive(response).await.unwrap();
@@ -682,12 +677,7 @@ async fn client_request_can_mark_authority_and_path_sensitive() {
             .uri("https://example.com/secret")
             .body(())
             .unwrap();
-        request
-            .extensions_mut()
-            .insert(client::SensitivePseudoHeaders {
-                authority: false,
-                path: true,
-            });
+        request.extensions_mut().insert(ext::SensitivePath);
 
         let (response, _) = client.send_request(request, true).unwrap();
         h2.drive(response).await.unwrap();

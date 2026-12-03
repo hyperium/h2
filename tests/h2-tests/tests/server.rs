@@ -113,20 +113,18 @@ async fn server_preserves_sensitive_pseudo_header_flags() {
 
     let h2 = async move {
         let mut srv = server::handshake(io).await.expect("handshake");
-        for expected in [
-            client::SensitivePseudoHeaders {
-                authority: true,
-                path: false,
-            },
-            client::SensitivePseudoHeaders {
-                authority: false,
-                path: true,
-            },
-        ] {
+        for expected in [(true, false), (false, true)] {
             let (request, mut stream) = srv.next().await.unwrap().unwrap();
             assert_eq!(
-                request.extensions().get::<client::SensitivePseudoHeaders>(),
-                Some(&expected)
+                request
+                    .extensions()
+                    .get::<ext::SensitiveAuthority>()
+                    .is_some(),
+                expected.0
+            );
+            assert_eq!(
+                request.extensions().get::<ext::SensitivePath>().is_some(),
+                expected.1
             );
             stream
                 .send_response(

@@ -177,19 +177,6 @@ pub struct SendRequest<B: Buf> {
     pending: Option<proto::OpaqueStreamRef>,
 }
 
-/// Sensitivity flags for request pseudo-headers.
-///
-/// Insert this into a request's extensions to encode `:authority` and/or
-/// `:path` as never-indexed HPACK fields. Server requests also carry this
-/// extension when either pseudo-header was received as never-indexed.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SensitivePseudoHeaders {
-    /// Encode the request's `:authority` pseudo-header as never-indexed.
-    pub authority: bool,
-    /// Encode the request's `:path` pseudo-header as never-indexed.
-    pub path: bool,
-}
-
 /// Returns a `SendRequest` instance once it is ready to send at least one
 /// request.
 #[derive(Debug)]
@@ -1660,7 +1647,8 @@ impl Peer {
         id: StreamId,
         request: Request<()>,
         protocol: Option<Protocol>,
-        sensitive_pseudo_headers: SensitivePseudoHeaders,
+        sensitive_authority: bool,
+        sensitive_path: bool,
         end_of_stream: bool,
     ) -> Result<Headers, SendError> {
         use http::request::Parts;
@@ -1681,12 +1669,12 @@ impl Peer {
         // Build the set pseudo header set. All requests will include `method`
         // and `path`.
         let mut pseudo = Pseudo::request(method, uri, protocol);
-        if sensitive_pseudo_headers.authority {
+        if sensitive_authority {
             if let Some(authority) = pseudo.authority.take() {
                 pseudo.authority = Some(authority.sensitive());
             }
         }
-        if sensitive_pseudo_headers.path {
+        if sensitive_path {
             if let Some(path) = pseudo.path.take() {
                 pseudo.path = Some(path.sensitive());
             }

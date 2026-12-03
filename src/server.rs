@@ -1668,16 +1668,14 @@ impl proto::Peer for Peer {
     ) -> Result<Self::Poll, Error> {
         use http::{uri, Version};
 
-        let sensitive_pseudo_headers = crate::client::SensitivePseudoHeaders {
-            authority: pseudo
-                .authority
-                .as_ref()
-                .map_or(false, |authority| authority.is_sensitive()),
-            path: pseudo
-                .path
-                .as_ref()
-                .map_or(false, |path| path.is_sensitive()),
-        };
+        let sensitive_authority = pseudo
+            .authority
+            .as_ref()
+            .map_or(false, |authority| authority.is_sensitive());
+        let sensitive_path = pseudo
+            .path
+            .as_ref()
+            .map_or(false, |path| path.is_sensitive());
 
         let mut b = Request::builder();
 
@@ -1786,8 +1784,13 @@ impl proto::Peer for Peer {
 
         *request.headers_mut() = fields;
 
-        if sensitive_pseudo_headers.authority || sensitive_pseudo_headers.path {
-            request.extensions_mut().insert(sensitive_pseudo_headers);
+        if sensitive_authority {
+            request
+                .extensions_mut()
+                .insert(crate::ext::SensitiveAuthority);
+        }
+        if sensitive_path {
+            request.extensions_mut().insert(crate::ext::SensitivePath);
         }
 
         Ok(request)
