@@ -799,8 +799,19 @@ impl Recv {
         }
 
         let is_budgeted = !frame.is_end_stream();
+        let mut payload = frame.into_payload();
+        // The payload is a slice of the buffer the codec read the whole frame into (its 9-byte
+        // head included), and that buffer stays allocated as long as the payload does. A frame of
+        // 16,384 bytes is thus a 16,393-byte allocation, which allocators round up to their next
+        // size class (20 KiB in mimalloc and jemalloc), and a stream whose reader waits holds a
+        // window's worth of them: ~1.25x the window. When frames are already queued (the reader is
+        // behind), the payload is copied into an allocation of its own exact size, and the codec
+        // reuses its buffer for the next read. A reader that keeps up takes every frame as it is.
+        if !stream.pending_recv.is_empty() {
+            payload = Bytes::copy_from_slice(&payload);
+        }
         let event = Event::Data(DataEvent {
-            payload: frame.into_payload(),
+            payload,
             is_budgeted,
         });
 
