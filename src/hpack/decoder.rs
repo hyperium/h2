@@ -158,7 +158,7 @@ impl Decoder {
             max_size_update: None,
             last_max_update: size,
             table: Table::new(size),
-            buffer: BytesMut::with_capacity(4096),
+            buffer: BytesMut::new(),
         }
     }
 
@@ -894,6 +894,40 @@ mod test {
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn test_decoded_pseudo_header_does_not_share_large_scratch() {
+        let mut de = Decoder::new(4096);
+
+        // :authority (static index 1), literal with incremental indexing,
+        // Huffman-coded value: kept as is, and in the dynamic table.
+        let value = huff_encode(b"example.com");
+        let mut buf = BytesMut::new();
+        buf.extend([0b0100_0000 | 1, 0x80 | value.len() as u8]);
+        buf.extend(&value);
+
+        let mut res = vec![];
+        de.decode(&mut Cursor::new(&mut buf), |h| {
+            res.push(h);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+
+        match res[0] {
+            Header::Authority(ref v) => assert_eq!(v.as_str(), "example.com"),
+            _ => panic!(),
+        }
+        assert_eq!(de.table.size(), 32 + 10 + "example.com".len());
+
+        // The decoded value is a slice of the scratch buffer's allocation,
+        // and the table keeps it for the connection's lifetime: what is left
+        // of that allocation must be small, not a preallocated block.
+        assert!(
+            de.buffer.capacity() < 64,
+            "scratch buffer shares {} spare bytes with a decoded value",
+            de.buffer.capacity()
+        );
     }
 
     fn huff_encode(src: &[u8]) -> BytesMut {
