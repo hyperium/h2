@@ -210,3 +210,143 @@ where
         Self::new(src)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::Ping;
+    use bytes::Bytes;
+    use std::collections::VecDeque;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+    use tokio::io::ReadBuf;
+
+    /// Reads the queued chunks, one per read, then is pending; takes every
+    /// write.
+    #[derive(Default)]
+    struct Io {
+        reads: VecDeque<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl AsyncRead for Io {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.reads.pop_front() {
+                Some(chunk) => {
+                    buf.put_slice(&chunk);
+                    Poll::Ready(Ok(()))
+                }
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl AsyncWrite for Io {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // Safety: the vtable functions do nothing with the data pointer.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn ping_frame(payload: [u8; 8]) -> Vec<u8> {
+        let mut frame = vec![0, 0, 8, 0x6, 0, 0, 0, 0, 0];
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    fn next_frame(codec: &mut Codec<Io, Bytes>) -> Poll<Option<Result<Frame, Error>>> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        Pin::new(codec).poll_next(&mut cx)
+    }
+
+    fn read_capacity(codec: &Codec<Io, Bytes>) -> usize {
+        codec.inner.read_buffer_capacity()
+    }
+
+    fn write_capacity(codec: &Codec<Io, Bytes>) -> usize {
+        codec.inner.get_ref().write_buffer_capacity()
+    }
+
+    #[test]
+    fn idle_connection_releases_read_buffer() {
+        let mut codec = Codec::<Io, Bytes>::new(Io::default());
+        assert_eq!(read_capacity(&codec), 0);
+
+        codec.get_mut().reads.push_back(ping_frame(*b"pingpong"));
+        match next_frame(&mut codec) {
+            Poll::Ready(Some(Ok(Frame::Ping(ping)))) => assert_eq!(ping.payload(), b"pingpong"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(next_frame(&mut codec).is_pending());
+        assert_eq!(read_capacity(&codec), 0);
+
+        // Reading again after the release.
+        codec.get_mut().reads.push_back(ping_frame(*b"12345678"));
+        match next_frame(&mut codec) {
+            Poll::Ready(Some(Ok(Frame::Ping(ping)))) => assert_eq!(ping.payload(), b"12345678"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_frame_keeps_read_buffer() {
+        let mut codec = Codec::<Io, Bytes>::new(Io::default());
+        let frame = ping_frame(*b"pingpong");
+
+        codec.get_mut().reads.push_back(frame[..5].to_vec());
+        assert!(next_frame(&mut codec).is_pending());
+        assert!(read_capacity(&codec) > 0);
+
+        codec.get_mut().reads.push_back(frame[5..].to_vec());
+        match next_frame(&mut codec) {
+            Poll::Ready(Some(Ok(Frame::Ping(ping)))) => assert_eq!(ping.payload(), b"pingpong"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flushed_connection_releases_write_buffer() {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut codec = Codec::<Io, Bytes>::new(Io::default());
+        assert_eq!(write_capacity(&codec), 0);
+
+        for payload in [*b"pingpong", *b"12345678"] {
+            assert!(codec.poll_ready(&mut cx).is_ready());
+            codec.buffer(Ping::new(payload).into()).unwrap();
+            assert!(write_capacity(&codec) > 0);
+            assert!(codec.flush(&mut cx).is_ready());
+            assert_eq!(write_capacity(&codec), 0);
+        }
+
+        let mut expected = ping_frame(*b"pingpong");
+        expected.extend(ping_frame(*b"12345678"));
+        assert_eq!(codec.get_mut().written, expected);
+    }
+}
