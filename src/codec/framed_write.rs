@@ -3,6 +3,8 @@ use crate::codec::UserError::*;
 use crate::frame::{self, Frame, FrameSize};
 use crate::hpack;
 
+use super::buffer_pool::{self, BufferKind};
+
 use bytes::{Buf, BufMut, BytesMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -59,17 +61,6 @@ enum Next<B> {
     Data(frame::Data<B>),
     Continuation(frame::Continuation),
 }
-
-/// Write buffer reserved when a frame is buffered on a connection that holds
-/// none.
-///
-/// The minimum MAX_FRAME_SIZE is 16kb, so always be able to send a HEADERS
-/// frame that big.
-///
-/// Once everything buffered has been written, the buffer is released: an
-/// idle connection then costs no buffer memory, which adds up with many
-/// connections.
-const DEFAULT_BUFFER_CAPACITY: usize = 16 * 1_024;
 
 /// Chain payloads bigger than this when vectored I/O is enabled. The remote
 /// will never advertise a max frame size less than this (well, the spec says
@@ -174,9 +165,10 @@ where
             }
         }
 
-        // Everything buffered has been written: release the buffer, see
-        // DEFAULT_BUFFER_CAPACITY.
-        self.encoder.buf = Cursor::new(BytesMut::new());
+        // Everything buffered has been written: an idle connection holds no
+        // write buffer.
+        let buf = std::mem::replace(&mut self.encoder.buf, Cursor::new(BytesMut::new()));
+        buffer_pool::give(BufferKind::Write, buf.into_inner());
 
         tracing::trace!("flushing buffer");
         // Flush the upstream
@@ -233,8 +225,10 @@ where
         // Ensure that we have enough capacity to accept the write.
         assert!(self.has_capacity());
         if self.buf.get_ref().capacity() == 0 {
-            // Released after the last write, see DEFAULT_BUFFER_CAPACITY.
-            self.buf.get_mut().reserve(DEFAULT_BUFFER_CAPACITY);
+            // Taken from the pool when a frame comes, given back once written.
+            // The minimum MAX_FRAME_SIZE is 16kb, so the buffer is always able
+            // to hold a HEADERS frame that big.
+            self.buf = Cursor::new(buffer_pool::take(BufferKind::Write));
         }
         let span = tracing::trace_span!("FramedWrite::buffer", frame = ?item);
         let _e = span.enter();
