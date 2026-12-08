@@ -12,6 +12,15 @@ use std::io::Cursor;
 use std::ops::ControlFlow;
 use std::str::Utf8Error;
 
+/// Room reserved in the scratch buffer when a Huffman-coded string does not
+/// fit in what is left of it.
+///
+/// Decoded values are slices of the scratch buffer, and some are kept for a
+/// while (`:path` while its request is in flight, `:authority` in the table
+/// for the connection's lifetime). Reserving a chunk lets several of them
+/// share one block, while a connection never keeps much more than a chunk.
+const SCRATCH_CHUNK: usize = 512;
+
 /// Decodes headers using HPACK
 #[derive(Debug)]
 pub struct Decoder {
@@ -333,6 +342,11 @@ impl Decoder {
 
         let offset = (buf.position() - old_pos) as usize;
         if huff {
+            // Worst case size of the decoded string, see `huffman::decode`.
+            let need = len * 8 / 5 + 1;
+            if self.buffer.capacity() - self.buffer.len() < need {
+                self.buffer.reserve(cmp::max(need, SCRATCH_CHUNK));
+            }
             let ret = {
                 let raw = &buf.chunk()[..len];
                 huffman::decode(raw, &mut self.buffer).map(|buf| StringMarker {
@@ -921,10 +935,10 @@ mod test {
         assert_eq!(de.table.size(), 32 + 10 + "example.com".len());
 
         // The decoded value is a slice of the scratch buffer's allocation,
-        // and the table keeps it for the connection's lifetime: what is left
-        // of that allocation must be small, not a preallocated block.
+        // and the table keeps it for the connection's lifetime: that
+        // allocation must be one chunk, not a large preallocated block.
         assert!(
-            de.buffer.capacity() < 64,
+            de.buffer.capacity() < SCRATCH_CHUNK,
             "scratch buffer shares {} spare bytes with a decoded value",
             de.buffer.capacity()
         );
