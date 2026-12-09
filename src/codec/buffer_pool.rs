@@ -15,6 +15,11 @@ use std::cell::RefCell;
 /// Buffers kept per thread, for each kind.
 const MAX_POOLED: usize = 32;
 
+/// The largest allocation a kept buffer may have. Buffers grow for large
+/// frames: two frames of the default max frame size (16 KB) and their headers
+/// fit, so a read buffer that grew for them is kept.
+const MAX_POOLED_SIZE: usize = 64 * 1024;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum BufferKind {
     Read,
@@ -86,8 +91,8 @@ fn reclaim(mut buf: BytesMut, used: usize) -> (BytesMut, usize) {
 /// `used` is at least how many bytes of the buffer's allocation lie before it:
 /// those of the frames split off from it since it was first taken. The whole
 /// allocation is then at most `used` plus its capacity, and buffers whose
-/// allocation may be much larger than the kind's capacity are freed rather
-/// than kept.
+/// allocation may be larger than `MAX_POOLED_SIZE` are freed rather than
+/// kept.
 pub(super) fn give(kind: BufferKind, mut buf: BytesMut, used: usize) {
     buf.clear();
     // The frames are often still in use here, so this is tried again when
@@ -95,7 +100,7 @@ pub(super) fn give(kind: BufferKind, mut buf: BytesMut, used: usize) {
     let (buf, used) = reclaim(buf, used);
     if used == 0 {
         // A whole buffer.
-        if buf.capacity() < kind.capacity() || buf.capacity() > 4 * kind.capacity() {
+        if buf.capacity() < kind.capacity() || buf.capacity() > MAX_POOLED_SIZE {
             return;
         }
     } else {
@@ -104,7 +109,7 @@ pub(super) fn give(kind: BufferKind, mut buf: BytesMut, used: usize) {
         // allocate anyway. With no room at all, the next read takes the
         // allocation back once the frames are gone, without reading.
         let spare = buf.capacity();
-        if (spare > 0 && spare < frame::HEADER_LEN) || used + spare > 4 * kind.capacity() {
+        if (spare > 0 && spare < frame::HEADER_LEN) || used + spare > MAX_POOLED_SIZE {
             return;
         }
     }
@@ -212,7 +217,7 @@ mod tests {
         let len = buf.capacity() - 2 * BufferKind::Read.capacity();
         buf.extend_from_slice(&vec![7; len]);
         let frame = buf.split();
-        assert!(buf.capacity() <= 4 * BufferKind::Read.capacity());
+        assert!(buf.capacity() <= MAX_POOLED_SIZE);
         give(BufferKind::Read, buf, len);
         assert_eq!(pooled(BufferKind::Read), 0);
         drop(frame);
@@ -231,7 +236,7 @@ mod tests {
     #[test]
     fn grown_buffer_is_not_kept() {
         let (mut buf, used) = take(BufferKind::Read);
-        buf.reserve(8 * BufferKind::Read.capacity());
+        buf.reserve(2 * MAX_POOLED_SIZE);
         give(BufferKind::Read, buf, used);
         assert_eq!(pooled(BufferKind::Read), 0);
     }
