@@ -342,8 +342,10 @@ impl Decoder {
 
         let offset = (buf.position() - old_pos) as usize;
         if huff {
-            // Worst case size of the decoded string, see `huffman::decode`.
-            let need = len * 8 / 5 + 1;
+            // `huffman::decode` needs room for the longest string `len` bytes
+            // can decode to. Reserving here first decides how much: a chunk
+            // that later strings can share, see `SCRATCH_CHUNK`.
+            let need = huffman::max_decoded_len(len);
             if self.buffer.capacity() - self.buffer.len() < need {
                 self.buffer.reserve(cmp::max(need, SCRATCH_CHUNK));
             }

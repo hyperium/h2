@@ -129,16 +129,23 @@ fn decode_code_slow(
     }
 }
 
+/// The most room `decode` uses in its buffer for `len` encoded bytes.
+///
+/// Every Huffman code is at least 5 bits long, so `len` input bytes can't
+/// decode to more than `len * 8 / 5` output bytes. One more byte covers the
+/// fast path, which always writes two bytes even when it decoded only one
+/// symbol.
+pub fn max_decoded_len(len: usize) -> usize {
+    len * 8 / 5 + 1
+}
+
 // Decodes a Huffman encoded string into the provided buffer.
 pub fn decode(src: &[u8], buf: &mut BytesMut) -> Result<BytesMut, DecoderError> {
     let len = src.len();
     let base_len = buf.len();
 
-    // Reserve the worst case output size. Every code is at least 5 bits,
-    // so `len` input bytes can't decode to more than `len * 8 / 5` output
-    // bytes. One more byte covers the fast path always writing two bytes
-    // even when it decoded only one symbol.
-    buf.resize(base_len + len * 8 / 5 + 1, 0);
+    // Reserve the worst case output size, see `max_decoded_len`.
+    buf.resize(base_len + max_decoded_len(len), 0);
     let dst = &mut buf[base_len..];
     let mut o = 0;
 
