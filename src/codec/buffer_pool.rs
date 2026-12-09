@@ -65,10 +65,20 @@ fn with_pool<R>(kind: BufferKind, f: impl FnOnce(&mut Vec<Pooled>) -> R) -> Opti
 /// are gone, it moves back to the start of its allocation instead of
 /// allocating.
 pub(super) fn take(kind: BufferKind) -> (BytesMut, usize) {
-    with_pool(kind, |p| p.pop())
-        .flatten()
-        .map(|p| (p.buf, p.used))
-        .unwrap_or_else(|| (BytesMut::with_capacity(kind.capacity()), 0))
+    match with_pool(kind, |p| p.pop()).flatten() {
+        Some(Pooled { buf, used }) => reclaim(buf, used),
+        None => (BytesMut::with_capacity(kind.capacity()), 0),
+    }
+}
+
+/// Moves a buffer back to the start of its allocation if the frames split
+/// off from it are gone: then nothing lies before it. While a frame still
+/// uses it, this changes nothing and allocates nothing.
+fn reclaim(mut buf: BytesMut, used: usize) -> (BytesMut, usize) {
+    if used > 0 && buf.is_empty() && buf.try_reclaim(buf.capacity() + 1) {
+        return (buf, 0);
+    }
+    (buf, used)
 }
 
 /// Keeps a buffer for later, emptied, or frees it.
@@ -78,14 +88,11 @@ pub(super) fn take(kind: BufferKind) -> (BytesMut, usize) {
 /// allocation is then at most `used` plus its capacity, and buffers whose
 /// allocation may be much larger than the kind's capacity are freed rather
 /// than kept.
-pub(super) fn give(kind: BufferKind, mut buf: BytesMut, mut used: usize) {
+pub(super) fn give(kind: BufferKind, mut buf: BytesMut, used: usize) {
     buf.clear();
-    // Once the frames split off from it are gone, the buffer moves back to the
-    // start of its allocation: then nothing lies before it. While a frame
-    // still uses it, this changes nothing and allocates nothing.
-    if used > 0 && buf.try_reclaim(buf.capacity() + 1) {
-        used = 0;
-    }
+    // The frames are often still in use here, so this is tried again when
+    // the buffer is taken.
+    let (buf, used) = reclaim(buf, used);
     if used == 0 {
         // A whole buffer.
         if buf.capacity() < kind.capacity() || buf.capacity() > 4 * kind.capacity() {
