@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn read_buffer_shared_with_a_frame_is_not_kept() {
+    fn read_buffer_shared_with_a_frame_is_kept() {
         let mut codec = Codec::<Io, Bytes>::new(Io::default());
 
         // A DATA frame on stream 1: its payload is a slice of the read buffer.
@@ -332,11 +332,19 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
 
-        // Idle while the payload is still held: the buffer is released, but
-        // not kept in the pool, so the payload is not kept alive by it.
+        // Idle while the payload is still held: the rest of the buffer is
+        // kept for the next read, and the payload is unchanged.
         assert!(next_frame(&mut codec).is_pending());
         assert_eq!(read_capacity(&codec), 0);
-        assert_eq!(buffer_pool::pooled(BufferKind::Read), 0);
+        assert_eq!(buffer_pool::pooled(BufferKind::Read), 1);
+        assert_eq!(data.payload(), &b"hello"[..]);
+
+        // The next frame is read into what is left of it.
+        codec.get_mut().reads.push_back(ping_frame(*b"pingpong"));
+        match next_frame(&mut codec) {
+            Poll::Ready(Some(Ok(Frame::Ping(ping)))) => assert_eq!(ping.payload(), b"pingpong"),
+            other => panic!("unexpected {other:?}"),
+        }
         assert_eq!(data.payload(), &b"hello"[..]);
     }
 

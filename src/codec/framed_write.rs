@@ -166,10 +166,9 @@ where
         }
 
         // Everything buffered has been written: an idle connection holds no
-        // write buffer. Nothing is ever split off from it, so nothing shares
-        // its memory.
+        // write buffer. Nothing is ever split off from it.
         let buf = std::mem::replace(&mut self.encoder.buf, Cursor::new(BytesMut::new()));
-        buffer_pool::give(BufferKind::Write, buf.into_inner(), false);
+        buffer_pool::give(BufferKind::Write, buf.into_inner(), 0);
 
         tracing::trace!("flushing buffer");
         // Flush the upstream
@@ -229,7 +228,7 @@ where
             // Taken from the pool when a frame comes, given back once written.
             // The minimum MAX_FRAME_SIZE is 16kb, so the buffer is always able
             // to hold a HEADERS frame that big.
-            self.buf = Cursor::new(buffer_pool::take(BufferKind::Write));
+            self.buf = Cursor::new(buffer_pool::take(BufferKind::Write).0);
         }
         let span = tracing::trace_span!("FramedWrite::buffer", frame = ?item);
         let _e = span.enter();

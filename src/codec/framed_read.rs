@@ -31,9 +31,9 @@ pub struct FramedRead<T> {
 
     decoder: FrameDecoder,
 
-    /// Whether frames were split off from the read buffer since it was
-    /// taken: only then can they still share its memory.
-    read_buffer_split: bool,
+    /// How many bytes of the read buffer's allocation lie before it, as far
+    /// as known: those of the frames split off from it, see `buffer_pool`.
+    read_buffer_used: usize,
 }
 
 #[derive(Debug)]
@@ -79,7 +79,7 @@ impl<T> FramedRead<T> {
         FramedRead {
             inner,
             decoder,
-            read_buffer_split: false,
+            read_buffer_used: 0,
         }
     }
 
@@ -459,24 +459,27 @@ where
         loop {
             tracing::trace!("poll");
             if self.inner.read_buffer().capacity() == 0 {
-                *self.inner.read_buffer_mut() = buffer_pool::take(BufferKind::Read);
-                self.read_buffer_split = false;
+                let (buf, used) = buffer_pool::take(BufferKind::Read);
+                *self.inner.read_buffer_mut() = buf;
+                self.read_buffer_used = used;
             }
             let polled = Pin::new(&mut self.inner).poll_next(cx);
             if polled.is_pending() && self.inner.read_buffer().is_empty() {
                 // Waiting for data with nothing buffered: an idle connection
-                // holds no read buffer. Frames decoded from it may still use
-                // its memory; then it is freed once they are gone.
-                let split = self.read_buffer_split;
+                // holds no read buffer.
+                let used = self.read_buffer_used;
                 buffer_pool::give(
                     BufferKind::Read,
                     std::mem::take(self.inner.read_buffer_mut()),
-                    split,
+                    used,
                 );
             }
             let bytes = match ready!(polled) {
                 Some(Ok(bytes)) => {
-                    self.read_buffer_split = true;
+                    // The frame was split off from the front of the buffer,
+                    // header included. Nothing else moves the buffer's start:
+                    // `Codec::new` sets `num_skip(0)`.
+                    self.read_buffer_used += bytes.len();
                     bytes
                 }
                 Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
