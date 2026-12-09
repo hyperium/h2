@@ -10,13 +10,18 @@ use std::{
     error::Error,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 const NUM_REQUESTS_TO_SEND: usize = 100_000;
+const BODY_REQUESTS_TO_SEND: usize = 20_000;
+/// Requests in flight at a time, and the size of each request's body.
+const BODY_CASES: [(usize, usize); 4] = [(1, 100), (1, 4096), (100, 100), (100, 4096)];
 const WRITE_CONTENTION_STREAMS: usize = 512;
 const WRITE_CONTENTION_CHUNKS_PER_STREAM: usize = 128;
 const WRITE_CONTENTION_CHUNK_SIZE: usize = 16 * 1024;
@@ -160,6 +165,79 @@ async fn send_requests(addr: &str) -> Result<(), Box<dyn Error>> {
         sum.div_f64(NUM_REQUESTS_TO_SEND as f64).as_millis()
     );
     Ok(())
+}
+
+// Requests with a body, a number of them in flight at a time. The server reads
+// each body before it responds.
+async fn send_requests_with_body(
+    addr: &str,
+    in_flight: usize,
+    body_len: usize,
+) -> Result<(), Box<dyn Error>> {
+    let tcp = loop {
+        let Ok(tcp) = TcpStream::connect(addr).await else {
+            continue;
+        };
+        break tcp;
+    };
+    let (client, h2) = client::handshake(tcp).await?;
+    tokio::spawn(async move {
+        if let Err(e) = h2.await {
+            println!("GOT ERR={:?}", e);
+        }
+    });
+
+    let body = Bytes::from(vec![0; body_len]);
+    let in_flight_permits = Arc::new(Semaphore::new(in_flight));
+    let instant = Instant::now();
+    let mut handles = Vec::with_capacity(BODY_REQUESTS_TO_SEND);
+    for _i in 0..BODY_REQUESTS_TO_SEND {
+        let permit = in_flight_permits.clone().acquire_owned().await?;
+        let mut client = client.clone().ready().await?;
+        let request = Request::builder().method("POST").body(()).unwrap();
+        let (response, mut send) = client.send_request(request, false)?;
+        send.send_data(body.clone(), true)?;
+        handles.push(tokio::spawn(async move {
+            let response = response.await.unwrap();
+            let mut body = response.into_body();
+            while let Some(chunk) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.unwrap().len());
+            }
+            drop(permit);
+        }));
+    }
+    for handle in handles {
+        handle.await?;
+    }
+
+    println!(
+        "{in_flight} in flight, {body_len} B body: Overall: {}ms.",
+        instant.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+fn body_benchmark() {
+    let addr = "127.0.0.1:5930";
+    println!(
+        "H2 requests with a body ({BODY_REQUESTS_TO_SEND} per case) in current-thread runtime at {addr}:"
+    );
+    std::thread::spawn(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(server(addr)).unwrap();
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for (in_flight, body_len) in BODY_CASES {
+        rt.block_on(send_requests_with_body(addr, in_flight, body_len))
+            .unwrap();
+    }
 }
 
 async fn write_contention_benchmark() -> Result<(), Box<dyn Error>> {
@@ -318,6 +396,11 @@ fn main() {
     let _ = env_logger::try_init();
     let bench = std::env::var("H2_BENCH").unwrap_or_else(|_| "all".to_string());
 
+    if bench == "body" {
+        body_benchmark();
+        return;
+    }
+
     if bench == "write-contention" {
         let worker_threads = write_contention_worker_threads();
         println!("H2 write contention worker threads: {worker_threads}");
@@ -372,5 +455,6 @@ fn main() {
             .build()
             .unwrap();
         rt.block_on(write_contention_benchmark()).unwrap();
+        body_benchmark();
     }
 }
