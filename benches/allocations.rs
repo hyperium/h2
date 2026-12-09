@@ -1,8 +1,9 @@
 //! Counts the server's allocations per request, for requests with a body.
 //!
-//! Allocation counts do not vary from run to run like times do, so small
-//! changes in how the server uses memory per request show here even when
-//! they do not show in `main`'s times.
+//! Allocation counts vary much less from run to run than times do (they
+//! depend a little on how the data arrives in reads), so changes in how the
+//! server uses memory per request show here even when they do not show in
+//! `main`'s times.
 //!
 //! The server and the client run on their own threads, each in a
 //! current-thread runtime. Only allocations made on the server thread are

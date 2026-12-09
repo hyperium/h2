@@ -15,9 +15,14 @@ use std::cell::RefCell;
 /// Buffers kept per thread, for each kind.
 const MAX_POOLED: usize = 32;
 
-/// The largest allocation a kept buffer may have. Buffers grow for large
-/// frames: two frames of the default max frame size (16 KB) and their headers
-/// fit, so a read buffer that grew for them is kept.
+/// The largest allocation a kept buffer may have.
+///
+/// For a read buffer that frames still use, the size checked is an upper
+/// bound (see `give`), and it can be well above the real size: it still counts
+/// the bytes of frames read before the buffer was moved or copied while
+/// reading. Read buffers after a few full frames of the default max frame size
+/// (16 KB) are 8 to 32 KB, but their bound can pass 32 KB; with this limit,
+/// most of them are kept.
 const MAX_POOLED_SIZE: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug)]
@@ -66,9 +71,8 @@ fn with_pool<R>(kind: BufferKind, f: impl FnOnce(&mut Vec<Pooled>) -> R) -> Opti
 /// An empty buffer, and how many bytes of its allocation lie before it.
 ///
 /// A new buffer has `kind.capacity()`. One that frames were split off from
-/// before may have less, even none: when it needs more room once those frames
-/// are gone, it moves back to the start of its allocation instead of
-/// allocating.
+/// before may have less: when it needs more room once those frames are gone,
+/// it moves back to the start of its allocation instead of allocating.
 pub(super) fn take(kind: BufferKind) -> (BytesMut, usize) {
     match with_pool(kind, |p| p.pop()).flatten() {
         Some(Pooled { buf, used }) => reclaim(buf, used),
@@ -106,10 +110,9 @@ pub(super) fn give(kind: BufferKind, mut buf: BytesMut, used: usize) {
     } else {
         // What is left of a buffer that frames still use. Room for less than
         // a frame header is not worth a read: the next one would have to
-        // allocate anyway. With no room at all, the next read takes the
-        // allocation back once the frames are gone, without reading.
+        // allocate anyway.
         let spare = buf.capacity();
-        if (spare > 0 && spare < frame::HEADER_LEN) || used + spare > MAX_POOLED_SIZE {
+        if spare < frame::HEADER_LEN || used + spare > MAX_POOLED_SIZE {
             return;
         }
     }
@@ -175,26 +178,6 @@ mod tests {
         assert_eq!(used, 0);
         assert_eq!(again.as_ptr(), ptr);
         assert_eq!(again.capacity(), capacity);
-    }
-
-    #[test]
-    fn full_split_buffer_is_kept() {
-        // All of the buffer was split off and a frame still uses it: nothing
-        // is left to read into, but the allocation is reused once the frame
-        // is gone.
-        let (mut buf, used) = take(BufferKind::Read);
-        let ptr = buf.as_ptr();
-        let len = buf.capacity();
-        buf.extend_from_slice(&vec![7; len]);
-        let frame = buf.split();
-        give(BufferKind::Read, buf, used + len);
-        assert_eq!(pooled(BufferKind::Read), 1);
-
-        let (mut again, used) = take(BufferKind::Read);
-        assert_eq!(used, len);
-        drop(frame);
-        again.reserve(1);
-        assert_eq!(again.as_ptr(), ptr);
     }
 
     #[test]
