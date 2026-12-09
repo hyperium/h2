@@ -18,6 +18,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::length_delimited;
+use tokio_util::codec::FramedRead as InnerFramedRead;
 
 use std::io;
 
@@ -48,7 +49,9 @@ where
             .length_field_length(3)
             .length_adjustment(9)
             .num_skip(0) // Don't skip the header
-            .new_read(framed_write);
+            .new_codec();
+        // No read buffer until there is data to read, see `FramedRead::new`.
+        let delimited = InnerFramedRead::with_capacity(framed_write, delimited, 0);
 
         let mut inner = FramedRead::new(delimited);
 
@@ -214,6 +217,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::buffer_pool::{self, BufferKind};
     use super::*;
     use crate::frame::Ping;
     use bytes::Bytes;
@@ -316,6 +320,40 @@ mod tests {
     }
 
     #[test]
+    fn read_buffer_shared_with_a_frame_is_not_kept() {
+        let mut codec = Codec::<Io, Bytes>::new(Io::default());
+
+        // A DATA frame on stream 1: its payload is a slice of the read buffer.
+        let mut frame = vec![0, 0, 5, 0x0, 0, 0, 0, 0, 1];
+        frame.extend_from_slice(b"hello");
+        codec.get_mut().reads.push_back(frame);
+        let data = match next_frame(&mut codec) {
+            Poll::Ready(Some(Ok(Frame::Data(data)))) => data,
+            other => panic!("unexpected {other:?}"),
+        };
+
+        // Idle while the payload is still held: the buffer is released, but
+        // not kept in the pool, so the payload is not kept alive by it.
+        assert!(next_frame(&mut codec).is_pending());
+        assert_eq!(read_capacity(&codec), 0);
+        assert_eq!(buffer_pool::pooled(BufferKind::Read), 0);
+        assert_eq!(data.payload(), &b"hello"[..]);
+    }
+
+    #[test]
+    fn read_buffer_is_kept_once_frames_are_gone() {
+        let mut codec = Codec::<Io, Bytes>::new(Io::default());
+        codec.get_mut().reads.push_back(ping_frame(*b"pingpong"));
+        assert!(matches!(
+            next_frame(&mut codec),
+            Poll::Ready(Some(Ok(Frame::Ping(_))))
+        ));
+        assert!(next_frame(&mut codec).is_pending());
+        assert_eq!(read_capacity(&codec), 0);
+        assert_eq!(buffer_pool::pooled(BufferKind::Read), 1);
+    }
+
+    #[test]
     fn partial_frame_keeps_read_buffer() {
         let mut codec = Codec::<Io, Bytes>::new(Io::default());
         let frame = ping_frame(*b"pingpong");
@@ -342,8 +380,11 @@ mod tests {
             assert!(codec.poll_ready(&mut cx).is_ready());
             codec.buffer(Ping::new(payload).into()).unwrap();
             assert!(write_capacity(&codec) > 0);
+            // The second frame reuses the buffer the first one gave back.
+            assert_eq!(buffer_pool::pooled(BufferKind::Write), 0);
             assert!(codec.flush(&mut cx).is_ready());
             assert_eq!(write_capacity(&codec), 0);
+            assert_eq!(buffer_pool::pooled(BufferKind::Write), 1);
         }
 
         let mut expected = ping_frame(*b"pingpong");

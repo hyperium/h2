@@ -55,25 +55,31 @@ pub(super) fn take(kind: BufferKind) -> BytesMut {
 ///
 /// Only buffers that share their memory with nothing else are kept. Buffers
 /// that grew much beyond the kind's capacity are freed rather than kept.
-pub(super) fn give(kind: BufferKind, mut buf: BytesMut) {
+///
+/// `split` tells whether frames were split off from the buffer since it was
+/// taken. Only then can it share its memory, and only then is that checked:
+/// the check costs a small allocation on a buffer that was never split.
+pub(super) fn give(kind: BufferKind, mut buf: BytesMut, split: bool) {
     buf.clear();
-    // Frames decoded from a read buffer are split off from it and share its
-    // allocation. Such a buffer must not be kept: it would keep the frames'
-    // memory alive while it waits in the pool. `try_reclaim` alone does not
-    // tell: it succeeds without looking at the other users when what is left
-    // past the frames is already large enough, which is the case once the
-    // buffer grew for a large frame.
-    //
-    // Freezing a buffer that was never split allocates a small shared header
-    // once; the buffer keeps it from then on, so buffers going round the
-    // pool are not allocated again.
-    let shared = buf.freeze();
-    if !shared.is_unique() {
-        return;
+    if split {
+        // Frames split off from a read buffer share its allocation. Such a
+        // buffer must not be kept: it would keep the frames' memory alive
+        // while it waits in the pool. `BytesMut::try_reclaim` does not tell:
+        // it succeeds without looking at the other users when the space left
+        // past the frames is already large enough.
+        let frozen = buf.freeze();
+        if !frozen.is_unique() {
+            return;
+        }
+        buf = BytesMut::from(frozen);
+        // Unique: take the whole allocation back, from its start. The
+        // capacity of a split buffer counts only the space past the frames,
+        // which can be a small part of a large allocation. Asking for more
+        // room than that moves the empty buffer back to the start of its
+        // allocation, if it is not there already.
+        let _ = buf.try_reclaim(buf.capacity() + 1);
     }
-    let mut buf = BytesMut::from(shared);
-    // Unique: moves what is left back to the start of the allocation.
-    if !buf.try_reclaim(kind.capacity()) || buf.capacity() > 4 * kind.capacity() {
+    if buf.capacity() < kind.capacity() || buf.capacity() > 4 * kind.capacity() {
         return;
     }
     with_pool(kind, |p| {
@@ -83,20 +89,22 @@ pub(super) fn give(kind: BufferKind, mut buf: BytesMut) {
     });
 }
 
+/// The number of buffers of this kind kept on this thread.
+#[cfg(test)]
+pub(super) fn pooled(kind: BufferKind) -> usize {
+    with_pool(kind, |p| p.len()).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn pooled(kind: BufferKind) -> usize {
-        with_pool(kind, |p| p.len()).unwrap()
-    }
 
     #[test]
     fn given_buffer_is_taken_again() {
         let buf = take(BufferKind::Write);
         assert!(buf.capacity() >= BufferKind::Write.capacity());
         let ptr = buf.as_ptr();
-        give(BufferKind::Write, buf);
+        give(BufferKind::Write, buf, false);
         assert_eq!(pooled(BufferKind::Write), 1);
 
         let again = take(BufferKind::Write);
@@ -111,7 +119,7 @@ mod tests {
         buf.extend_from_slice(b"frame");
         // A decoded frame still uses the buffer's memory.
         let frame = buf.split();
-        give(BufferKind::Read, buf);
+        give(BufferKind::Read, buf, true);
         assert_eq!(pooled(BufferKind::Read), 0);
         assert_eq!(&frame[..], b"frame");
     }
@@ -124,7 +132,7 @@ mod tests {
         buf.extend_from_slice(&[7; 2 * 8 * 1024]);
         let frame = buf.split();
         assert!(buf.capacity() >= BufferKind::Read.capacity());
-        give(BufferKind::Read, buf);
+        give(BufferKind::Read, buf, true);
         assert_eq!(pooled(BufferKind::Read), 0);
         assert_eq!(frame.len(), 2 * 8 * 1024);
     }
@@ -132,18 +140,38 @@ mod tests {
     #[test]
     fn buffer_is_kept_once_its_frames_are_gone() {
         let mut buf = take(BufferKind::Read);
+        let ptr = buf.as_ptr();
+        let capacity = buf.capacity();
         buf.extend_from_slice(b"frame");
         drop(buf.split());
-        give(BufferKind::Read, buf);
+        give(BufferKind::Read, buf, true);
         assert_eq!(pooled(BufferKind::Read), 1);
-        assert!(take(BufferKind::Read).capacity() >= BufferKind::Read.capacity());
+
+        // Taken again whole, from the start of its allocation.
+        let again = take(BufferKind::Read);
+        assert_eq!(again.as_ptr(), ptr);
+        assert_eq!(again.capacity(), capacity);
+    }
+
+    #[test]
+    fn grown_split_buffer_is_not_kept() {
+        // A large frame made the buffer grow far beyond its kind's capacity.
+        // Once the frame is gone, the space left past it looks like a buffer
+        // of normal size, but the allocation is much larger.
+        let mut buf = BytesMut::with_capacity(64 * BufferKind::Read.capacity());
+        let len = buf.capacity() - 2 * BufferKind::Read.capacity();
+        buf.extend_from_slice(&vec![7; len]);
+        drop(buf.split());
+        assert!(buf.capacity() <= 4 * BufferKind::Read.capacity());
+        give(BufferKind::Read, buf, true);
+        assert_eq!(pooled(BufferKind::Read), 0);
     }
 
     #[test]
     fn grown_buffer_is_not_kept() {
         let mut buf = take(BufferKind::Read);
         buf.reserve(8 * BufferKind::Read.capacity());
-        give(BufferKind::Read, buf);
+        give(BufferKind::Read, buf, false);
         assert_eq!(pooled(BufferKind::Read), 0);
     }
 
@@ -153,7 +181,7 @@ mod tests {
             .map(|_| BytesMut::with_capacity(BufferKind::Write.capacity()))
             .collect();
         for buf in bufs {
-            give(BufferKind::Write, buf);
+            give(BufferKind::Write, buf, false);
         }
         assert_eq!(pooled(BufferKind::Write), MAX_POOLED);
     }

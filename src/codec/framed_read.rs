@@ -30,6 +30,10 @@ pub struct FramedRead<T> {
     inner: InnerFramedRead<T, LengthDelimitedCodec>,
 
     decoder: FrameDecoder,
+
+    /// Whether frames were split off from the read buffer since it was
+    /// taken: only then can they still share its memory.
+    read_buffer_split: bool,
 }
 
 #[derive(Debug)]
@@ -67,12 +71,16 @@ enum Continuable {
 }
 
 impl<T> FramedRead<T> {
-    pub fn new(mut inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
+    /// A connection holds a read buffer only while there is data to read:
+    /// `inner` should be made with no buffer capacity, and one is taken from
+    /// the pool when a read starts, see `poll_next`.
+    pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
         let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
-        // A connection holds a read buffer only while reading: taken from the
-        // pool when a read starts, see `poll_next`.
-        buffer_pool::give(BufferKind::Read, std::mem::take(inner.read_buffer_mut()));
-        FramedRead { inner, decoder }
+        FramedRead {
+            inner,
+            decoder,
+            read_buffer_split: false,
+        }
     }
 
     pub fn get_ref(&self) -> &T {
@@ -452,19 +460,25 @@ where
             tracing::trace!("poll");
             if self.inner.read_buffer().capacity() == 0 {
                 *self.inner.read_buffer_mut() = buffer_pool::take(BufferKind::Read);
+                self.read_buffer_split = false;
             }
             let polled = Pin::new(&mut self.inner).poll_next(cx);
             if polled.is_pending() && self.inner.read_buffer().is_empty() {
                 // Waiting for data with nothing buffered: an idle connection
                 // holds no read buffer. Frames decoded from it may still use
                 // its memory; then it is freed once they are gone.
+                let split = self.read_buffer_split;
                 buffer_pool::give(
                     BufferKind::Read,
                     std::mem::take(self.inner.read_buffer_mut()),
+                    split,
                 );
             }
             let bytes = match ready!(polled) {
-                Some(Ok(bytes)) => bytes,
+                Some(Ok(bytes)) => {
+                    self.read_buffer_split = true;
+                    bytes
+                }
                 Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
                 None => return Poll::Ready(None),
             };

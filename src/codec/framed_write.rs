@@ -166,9 +166,10 @@ where
         }
 
         // Everything buffered has been written: an idle connection holds no
-        // write buffer.
+        // write buffer. Nothing is ever split off from it, so nothing shares
+        // its memory.
         let buf = std::mem::replace(&mut self.encoder.buf, Cursor::new(BytesMut::new()));
-        buffer_pool::give(BufferKind::Write, buf.into_inner());
+        buffer_pool::give(BufferKind::Write, buf.into_inner(), false);
 
         tracing::trace!("flushing buffer");
         // Flush the upstream
