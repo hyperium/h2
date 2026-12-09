@@ -478,7 +478,10 @@ where
                 Some(Ok(bytes)) => {
                     // The frame was split off from the front of the buffer,
                     // header included. Nothing else moves the buffer's start:
-                    // `Codec::new` sets `num_skip(0)`.
+                    // `Codec::new` sets `num_skip(0)`, and
+                    // `LengthDelimitedCodec` reads the header without
+                    // advancing the buffer. If that changed, this would count
+                    // too little and the pool's bound would not hold.
                     self.read_buffer_used += bytes.len();
                     bytes
                 }

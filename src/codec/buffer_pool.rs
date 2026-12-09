@@ -7,6 +7,8 @@
 //! buffers in use follow the connections that are busy at the same time, not
 //! all connections, without an allocation each time a connection wakes up.
 
+use crate::frame;
+
 use bytes::BytesMut;
 use std::cell::RefCell;
 
@@ -76,12 +78,28 @@ pub(super) fn take(kind: BufferKind) -> (BytesMut, usize) {
 /// allocation is then at most `used` plus its capacity, and buffers whose
 /// allocation may be much larger than the kind's capacity are freed rather
 /// than kept.
-pub(super) fn give(kind: BufferKind, mut buf: BytesMut, used: usize) {
+pub(super) fn give(kind: BufferKind, mut buf: BytesMut, mut used: usize) {
     buf.clear();
-    // A buffer nothing was split from must be a whole one.
-    let min = if used == 0 { kind.capacity() } else { 0 };
-    if buf.capacity() < min || used + buf.capacity() > 4 * kind.capacity() {
-        return;
+    // Once the frames split off from it are gone, the buffer moves back to the
+    // start of its allocation: then nothing lies before it. While a frame
+    // still uses it, this changes nothing and allocates nothing.
+    if used > 0 && buf.try_reclaim(buf.capacity() + 1) {
+        used = 0;
+    }
+    if used == 0 {
+        // A whole buffer.
+        if buf.capacity() < kind.capacity() || buf.capacity() > 4 * kind.capacity() {
+            return;
+        }
+    } else {
+        // What is left of a buffer that frames still use. Room for less than
+        // a frame header is not worth a read: the next one would have to
+        // allocate anyway. With no room at all, the next read takes the
+        // allocation back once the frames are gone, without reading.
+        let spare = buf.capacity();
+        if (spare > 0 && spare < frame::HEADER_LEN) || used + spare > 4 * kind.capacity() {
+            return;
+        }
     }
     with_pool(kind, |p| {
         if p.len() < MAX_POOLED {
@@ -133,33 +151,72 @@ mod tests {
     }
 
     #[test]
+    fn buffer_is_whole_again_once_its_frames_are_gone() {
+        let (mut buf, used) = take(BufferKind::Read);
+        let ptr = buf.as_ptr();
+        let capacity = buf.capacity();
+        buf.extend_from_slice(b"frame");
+        drop(buf.split());
+        give(BufferKind::Read, buf, used + 5);
+
+        let (again, used) = take(BufferKind::Read);
+        assert_eq!(used, 0);
+        assert_eq!(again.as_ptr(), ptr);
+        assert_eq!(again.capacity(), capacity);
+    }
+
+    #[test]
     fn full_split_buffer_is_kept() {
-        // All of the buffer was split off: nothing is left to read into, but
-        // the allocation is reused once the frames are gone.
+        // All of the buffer was split off and a frame still uses it: nothing
+        // is left to read into, but the allocation is reused once the frame
+        // is gone.
         let (mut buf, used) = take(BufferKind::Read);
         let ptr = buf.as_ptr();
         let len = buf.capacity();
         buf.extend_from_slice(&vec![7; len]);
-        drop(buf.split());
+        let frame = buf.split();
         give(BufferKind::Read, buf, used + len);
         assert_eq!(pooled(BufferKind::Read), 1);
 
         let (mut again, used) = take(BufferKind::Read);
         assert_eq!(used, len);
+        drop(frame);
         again.reserve(1);
         assert_eq!(again.as_ptr(), ptr);
     }
 
     #[test]
+    fn rest_smaller_than_a_frame_header_is_not_kept() {
+        let (mut buf, used) = take(BufferKind::Read);
+        let len = buf.capacity() - (frame::HEADER_LEN - 1);
+        buf.extend_from_slice(&vec![7; len]);
+        let frame = buf.split();
+        give(BufferKind::Read, buf, used + len);
+        assert_eq!(pooled(BufferKind::Read), 0);
+        drop(frame);
+    }
+
+    #[test]
     fn grown_split_buffer_is_not_kept() {
-        // A large frame made the buffer grow far beyond its kind's capacity.
-        // The space left past it looks like a buffer of normal size, but the
-        // allocation is much larger.
+        // A large frame made the buffer grow far beyond its kind's capacity,
+        // and still uses it. The space left past it looks like a buffer of
+        // normal size, but the allocation is much larger.
+        let mut buf = BytesMut::with_capacity(64 * BufferKind::Read.capacity());
+        let len = buf.capacity() - 2 * BufferKind::Read.capacity();
+        buf.extend_from_slice(&vec![7; len]);
+        let frame = buf.split();
+        assert!(buf.capacity() <= 4 * BufferKind::Read.capacity());
+        give(BufferKind::Read, buf, len);
+        assert_eq!(pooled(BufferKind::Read), 0);
+        drop(frame);
+    }
+
+    #[test]
+    fn grown_buffer_is_not_kept_once_its_frames_are_gone() {
         let mut buf = BytesMut::with_capacity(64 * BufferKind::Read.capacity());
         let len = buf.capacity() - 2 * BufferKind::Read.capacity();
         buf.extend_from_slice(&vec![7; len]);
         drop(buf.split());
-        assert!(buf.capacity() <= 4 * BufferKind::Read.capacity());
         give(BufferKind::Read, buf, len);
         assert_eq!(pooled(BufferKind::Read), 0);
     }

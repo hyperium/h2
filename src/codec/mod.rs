@@ -225,12 +225,13 @@ mod tests {
     use std::task::{RawWaker, RawWakerVTable, Waker};
     use tokio::io::ReadBuf;
 
-    /// Reads the queued chunks, one per read, then is pending; takes every
-    /// write.
+    /// Reads the queued chunks, one per read, then is pending. Takes every
+    /// write, or only up to `write_budget` bytes and then is pending.
     #[derive(Default)]
     struct Io {
         reads: VecDeque<Vec<u8>>,
         written: Vec<u8>,
+        write_budget: Option<usize>,
     }
 
     impl AsyncRead for Io {
@@ -255,8 +256,17 @@ mod tests {
             _: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            self.written.extend_from_slice(buf);
-            Poll::Ready(Ok(buf.len()))
+            let n = match self.write_budget {
+                Some(0) => return Poll::Pending,
+                Some(budget) => {
+                    let n = budget.min(buf.len());
+                    self.write_budget = Some(budget - n);
+                    n
+                }
+                None => buf.len(),
+            };
+            self.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -276,6 +286,34 @@ mod tests {
         static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
         // Safety: the vtable functions do nothing with the data pointer.
         unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn data_frame(payload: &[u8]) -> Vec<u8> {
+        let len = payload.len() as u32;
+        let mut frame = vec![
+            (len >> 16) as u8,
+            (len >> 8) as u8,
+            len as u8,
+            0x0,
+            0,
+            0,
+            0,
+            0,
+            1,
+        ];
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// The (type, flags, length) of each frame in `bytes`.
+    fn frame_heads(mut bytes: &[u8]) -> Vec<(u8, u8, usize)> {
+        let mut heads = vec![];
+        while !bytes.is_empty() {
+            let len = (bytes[0] as usize) << 16 | (bytes[1] as usize) << 8 | bytes[2] as usize;
+            heads.push((bytes[3], bytes[4], len));
+            bytes = &bytes[frame::HEADER_LEN + len..];
+        }
+        heads
     }
 
     fn ping_frame(payload: [u8; 8]) -> Vec<u8> {
@@ -324,28 +362,32 @@ mod tests {
         let mut codec = Codec::<Io, Bytes>::new(Io::default());
 
         // A DATA frame on stream 1: its payload is a slice of the read buffer.
-        let mut frame = vec![0, 0, 5, 0x0, 0, 0, 0, 0, 1];
-        frame.extend_from_slice(b"hello");
-        codec.get_mut().reads.push_back(frame);
-        let data = match next_frame(&mut codec) {
+        codec.get_mut().reads.push_back(data_frame(b"hello"));
+        let first = match next_frame(&mut codec) {
             Poll::Ready(Some(Ok(Frame::Data(data)))) => data,
             other => panic!("unexpected {other:?}"),
         };
 
         // Idle while the payload is still held: the rest of the buffer is
-        // kept for the next read, and the payload is unchanged.
+        // kept for the next read.
         assert!(next_frame(&mut codec).is_pending());
         assert_eq!(read_capacity(&codec), 0);
         assert_eq!(buffer_pool::pooled(BufferKind::Read), 1);
-        assert_eq!(data.payload(), &b"hello"[..]);
 
-        // The next frame is read into what is left of it.
-        codec.get_mut().reads.push_back(ping_frame(*b"pingpong"));
-        match next_frame(&mut codec) {
-            Poll::Ready(Some(Ok(Frame::Ping(ping)))) => assert_eq!(ping.payload(), b"pingpong"),
+        // The next frame is read into what is left of it: right after the
+        // first one, in the same allocation.
+        codec.get_mut().reads.push_back(data_frame(b"world"));
+        let second = match next_frame(&mut codec) {
+            Poll::Ready(Some(Ok(Frame::Data(data)))) => data,
             other => panic!("unexpected {other:?}"),
-        }
-        assert_eq!(data.payload(), &b"hello"[..]);
+        };
+        let first_end = first.payload().as_ptr() as usize + first.payload().len();
+        assert_eq!(
+            second.payload().as_ptr() as usize,
+            first_end + frame::HEADER_LEN
+        );
+        assert_eq!(first.payload(), &b"hello"[..]);
+        assert_eq!(second.payload(), &b"world"[..]);
     }
 
     #[test]
@@ -358,7 +400,95 @@ mod tests {
         ));
         assert!(next_frame(&mut codec).is_pending());
         assert_eq!(read_capacity(&codec), 0);
-        assert_eq!(buffer_pool::pooled(BufferKind::Read), 1);
+
+        // The PING was copied out of the buffer, so nothing uses it: it is
+        // kept whole, from the start of its allocation.
+        let (buf, used) = buffer_pool::take(BufferKind::Read);
+        assert_eq!(used, 0);
+        assert_eq!(buf.capacity(), BufferKind::Read.capacity());
+    }
+
+    #[test]
+    fn partial_write_keeps_write_buffer() {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut codec = Codec::<Io, Bytes>::new(Io {
+            write_budget: Some(5),
+            ..Default::default()
+        });
+
+        assert!(codec.poll_ready(&mut cx).is_ready());
+        codec.buffer(Ping::new(*b"pingpong").into()).unwrap();
+        assert!(codec.flush(&mut cx).is_pending());
+        // Not all written: the buffer holds the rest.
+        assert!(write_capacity(&codec) > 0);
+        assert_eq!(buffer_pool::pooled(BufferKind::Write), 0);
+
+        codec.get_mut().write_budget = None;
+        assert!(codec.flush(&mut cx).is_ready());
+        assert_eq!(write_capacity(&codec), 0);
+        assert_eq!(codec.get_mut().written, ping_frame(*b"pingpong"));
+    }
+
+    #[test]
+    fn chained_data_frame_is_written_whole() {
+        // A DATA payload this big is written from the frame itself, after
+        // the header in the write buffer.
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut codec = Codec::<Io, Bytes>::new(Io {
+            write_budget: Some(100),
+            ..Default::default()
+        });
+        let payload: Vec<u8> = (0..8192).map(|i| i as u8).collect();
+
+        assert!(codec.poll_ready(&mut cx).is_ready());
+        codec
+            .buffer(frame::Data::new(1.into(), Bytes::from(payload.clone())).into())
+            .unwrap();
+        assert!(codec.flush(&mut cx).is_pending());
+        assert!(write_capacity(&codec) > 0);
+
+        codec.get_mut().write_budget = None;
+        assert!(codec.flush(&mut cx).is_ready());
+        assert_eq!(write_capacity(&codec), 0);
+        assert_eq!(codec.get_mut().written, data_frame(&payload));
+    }
+
+    #[test]
+    fn continuation_frames_are_written_before_release() {
+        // A header block bigger than the max frame size is sent as HEADERS
+        // and CONTINUATION frames, encoded one after another into the write
+        // buffer as each is written.
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut codec = Codec::<Io, Bytes>::new(Io::default());
+
+        let mut fields = http::HeaderMap::new();
+        let value = "a".repeat(40 * 1024);
+        fields.insert("x-big", http::HeaderValue::from_str(&value).unwrap());
+        let pseudo = frame::Pseudo::request(
+            http::Method::GET,
+            http::Uri::from_static("http://localhost/"),
+            None,
+        );
+        let headers = frame::Headers::new(1.into(), pseudo, fields);
+
+        assert!(codec.poll_ready(&mut cx).is_ready());
+        codec.buffer(headers.into()).unwrap();
+        assert!(codec.flush(&mut cx).is_ready());
+        assert_eq!(write_capacity(&codec), 0);
+
+        let heads = frame_heads(&codec.get_mut().written);
+        assert!(heads.len() >= 2, "{heads:?}");
+        assert_eq!(heads[0].0, 0x1, "{heads:?}");
+        for &(kind, _, len) in &heads[1..] {
+            assert_eq!(kind, 0x9, "{heads:?}");
+            assert!(len <= frame::DEFAULT_MAX_FRAME_SIZE as usize);
+        }
+        // END_HEADERS only on the last one.
+        assert_eq!(heads.last().unwrap().1 & 0x4, 0x4);
+        assert!(heads[..heads.len() - 1].iter().all(|h| h.1 & 0x4 == 0));
     }
 
     #[test]
