@@ -24,7 +24,16 @@ use tokio::sync::Semaphore;
 
 const REQUESTS: usize = 10_000;
 /// Requests in flight at a time, and the size of each request's body.
-const CASES: [(usize, usize); 4] = [(1, 100), (1, 4096), (100, 100), (100, 4096)];
+const CASES: [(usize, usize); 8] = [
+    (1, 100),
+    (1, 4096),
+    (1, 16384),
+    (1, 65536),
+    (100, 100),
+    (100, 4096),
+    (100, 16384),
+    (100, 65536),
+];
 
 struct Counting;
 
