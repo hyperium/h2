@@ -42,6 +42,10 @@ where
     /// graceful shutdown.
     error: Option<frame::GoAway>,
 
+    /// Set on each received GOAWAY; cleared once sendable stream frames have
+    /// been flushed ahead of the next PING ACK.
+    flush_before_next_pong: bool,
+
     /// Pending GOAWAY frames to write.
     go_away: GoAway,
 
@@ -72,6 +76,8 @@ struct DynConnection<'a, B: Buf = Bytes> {
     streams: DynStreams<'a, B>,
 
     error: &'a mut Option<frame::GoAway>,
+
+    flush_before_next_pong: &'a mut bool,
 
     ping_pong: &'a mut PingPong,
 }
@@ -170,6 +176,7 @@ where
             inner: ConnectionInner {
                 state: State::Open,
                 error: None,
+                flush_before_next_pong: false,
                 go_away: GoAway::new(),
                 pending_refusal: None,
                 ping_pong: PingPong::new(),
@@ -227,7 +234,20 @@ where
         let _e = self.inner.span.enter();
         let span = tracing::trace_span!("poll_ready");
         let _e = span.enter();
-        // The order of these calls don't really matter too much
+        // A peer doing the RFC 9113 §6.8 two-step shutdown commits its final
+        // GOAWAY last_stream_id when it receives the PING ACK. So for the
+        // first PING ACK after each received GOAWAY, first flush the streams
+        // whose HEADERS are sendable now. Streams parked in `pending_open` by
+        // the peer's MAX_CONCURRENT_STREAMS are not sent here; the peer
+        // refuses them and its follow-up GOAWAY fails them as retryable.
+        // Later PING ACKs keep their usual priority over stream frames.
+        if self.inner.flush_before_next_pong && self.inner.ping_pong.has_pending_pong() {
+            ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
+            self.inner.flush_before_next_pong = false;
+        }
+        // Apart from the exception above, a PING ACK is buffered ahead of our
+        // own PING and SETTINGS frames and of stream frames still queued in
+        // the send buffer.
         ready!(self.inner.ping_pong.send_pending_pong(cx, &mut self.codec))?;
         ready!(self.inner.ping_pong.send_pending_ping(cx, &mut self.codec))?;
         ready!(self
@@ -456,6 +476,7 @@ where
             go_away,
             streams,
             error,
+            flush_before_next_pong,
             ping_pong,
             ..
         } = self;
@@ -465,6 +486,7 @@ where
             go_away,
             streams,
             error,
+            flush_before_next_pong,
             ping_pong,
         }
     }
@@ -626,6 +648,7 @@ where
                 // transition to GoAway.
                 self.streams.recv_go_away(&frame)?;
                 *self.error = Some(frame);
+                *self.flush_before_next_pong = true;
             }
             Some(Ping(frame)) => {
                 tracing::trace!(?frame, "recv PING");
