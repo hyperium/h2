@@ -1,3 +1,7 @@
+# [Unreleased]
+
+* Add propagate sensitive :authority, :path headers through HPACK and client requests.
+
 # 0.4.21 (November 24, 2026)
 
 * Change default max concurrent reset stream to be based on max concurrent streams, or otherwise a much larger default.

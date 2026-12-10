@@ -37,6 +37,19 @@ pub struct Headers {
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct HeadersFlag(u8);
 
+/// Represents whether a header value may be indexed by HPACK.
+///
+/// Marking a value sensitive encodes it as a "Literal Header Field Never
+/// Indexed" (RFC 7541 §6.2.3), which prevents it from entering the dynamic
+/// table and requires intermediaries to preserve the representation.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Sensitivity<T> {
+    /// A value that is not marked sensitive and may be indexed.
+    NotSensitive(T),
+    /// A value that must be encoded as never-indexed.
+    Sensitive(T),
+}
+
 #[derive(Eq, PartialEq)]
 pub struct PushPromise {
     /// The ID of the stream with which this frame is associated.
@@ -69,8 +82,10 @@ pub struct Pseudo {
     // Request
     pub method: Option<Method>,
     pub scheme: Option<BytesStr>,
-    pub authority: Option<BytesStr>,
-    pub path: Option<BytesStr>,
+    /// Request `:authority`, including its HPACK indexing sensitivity.
+    pub authority: Option<Sensitivity<BytesStr>>,
+    /// Request `:path`, including its HPACK indexing sensitivity.
+    pub path: Option<Sensitivity<BytesStr>>,
     pub protocol: Option<Protocol>,
 
     // Response
@@ -599,7 +614,7 @@ impl Pseudo {
             method: Some(method),
             scheme: None,
             authority: None,
-            path,
+            path: path.map(Sensitivity::NotSensitive),
             protocol,
             status: None,
         };
@@ -649,7 +664,7 @@ impl Pseudo {
     }
 
     pub fn set_authority(&mut self, authority: BytesStr) {
-        self.authority = Some(authority);
+        self.authority = Some(Sensitivity::NotSensitive(authority));
     }
 
     /// Whether it has status 1xx
@@ -741,11 +756,17 @@ impl Iterator for Iter {
             }
 
             if let Some(authority) = pseudo.authority.take() {
-                return Some(Authority(authority));
+                return Some(match authority {
+                    Sensitivity::NotSensitive(v) => Authority(v),
+                    Sensitivity::Sensitive(v) => SensitiveAuthority(v),
+                });
             }
 
             if let Some(path) = pseudo.path.take() {
-                return Some(Path(path));
+                return Some(match path {
+                    Sensitivity::NotSensitive(v) => Path(v),
+                    Sensitivity::Sensitive(v) => SensitivePath(v),
+                });
             }
 
             if let Some(protocol) = pseudo.protocol.take() {
@@ -943,10 +964,12 @@ impl HeaderBlock {
                         state.is_over_size = true;
                     }
                 }
-                Authority(v) => set_pseudo!(authority, v),
+                Authority(v) => set_pseudo!(authority, Sensitivity::NotSensitive(v)),
+                SensitiveAuthority(v) => set_pseudo!(authority, Sensitivity::Sensitive(v)),
                 Method(v) => set_pseudo!(method, v),
                 Scheme(v) => set_pseudo!(scheme, v),
-                Path(v) => set_pseudo!(path, v),
+                Path(v) => set_pseudo!(path, Sensitivity::NotSensitive(v)),
+                SensitivePath(v) => set_pseudo!(path, Sensitivity::Sensitive(v)),
                 Protocol(v) => set_pseudo!(protocol, v),
                 Status(v) => set_pseudo!(status, v),
             }
@@ -1102,7 +1125,9 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                    "example.com:8443"
+                ))),
                 ..Default::default()
             }
         );
@@ -1115,7 +1140,9 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com").into(),
+                authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                    "example.com"
+                ))),
                 ..Default::default()
             }
         );
@@ -1124,7 +1151,9 @@ mod test {
             Pseudo::request(Method::CONNECT, Uri::from_static("example.com:8443"), None),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                    "example.com:8443"
+                ))),
                 ..Default::default()
             }
         );
@@ -1145,9 +1174,11 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                    "example.com:8443"
+                ))),
                 scheme: BytesStr::from_static("https").into(),
-                path: BytesStr::from_static("/").into(),
+                path: Some(Sensitivity::NotSensitive(BytesStr::from_static("/"))),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1161,9 +1192,11 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com:8443").into(),
+                authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                    "example.com:8443"
+                ))),
                 scheme: BytesStr::from_static("https").into(),
-                path: BytesStr::from_static("/test").into(),
+                path: Some(Sensitivity::NotSensitive(BytesStr::from_static("/test"))),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1177,9 +1210,11 @@ mod test {
             ),
             Pseudo {
                 method: Method::CONNECT.into(),
-                authority: BytesStr::from_static("example.com").into(),
+                authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                    "example.com"
+                ))),
                 scheme: BytesStr::from_static("http").into(),
-                path: BytesStr::from_static("/a/b/c").into(),
+                path: Some(Sensitivity::NotSensitive(BytesStr::from_static("/a/b/c"))),
                 protocol: Protocol::from_static("the-bread-protocol").into(),
                 ..Default::default()
             }
@@ -1195,8 +1230,10 @@ mod test {
             Pseudo::request(Method::OPTIONS, Uri::from_static("example.com:8080"), None,),
             Pseudo {
                 method: Method::OPTIONS.into(),
-                authority: BytesStr::from_static("example.com:8080").into(),
-                path: BytesStr::from_static("*").into(),
+                authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                    "example.com:8080"
+                ))),
+                path: Some(Sensitivity::NotSensitive(BytesStr::from_static("*"))),
                 ..Default::default()
             }
         );
@@ -1312,9 +1349,11 @@ mod test {
                 ),
                 Pseudo {
                     method: method.clone().into(),
-                    authority: BytesStr::from_static("example.com:8080").into(),
+                    authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                        "example.com:8080"
+                    ))),
                     scheme: BytesStr::from_static("http").into(),
-                    path: BytesStr::from_static("/").into(),
+                    path: Some(Sensitivity::NotSensitive(BytesStr::from_static("/"))),
                     ..Default::default()
                 }
             );
@@ -1326,9 +1365,11 @@ mod test {
                 ),
                 Pseudo {
                     method: method.into(),
-                    authority: BytesStr::from_static("example.com").into(),
+                    authority: Some(Sensitivity::NotSensitive(BytesStr::from_static(
+                        "example.com"
+                    ))),
                     scheme: BytesStr::from_static("https").into(),
-                    path: BytesStr::from_static("/a/b/c").into(),
+                    path: Some(Sensitivity::NotSensitive(BytesStr::from_static("/a/b/c"))),
                     ..Default::default()
                 }
             );

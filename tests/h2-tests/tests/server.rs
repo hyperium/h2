@@ -70,6 +70,75 @@ async fn server_builder_set_max_concurrent_streams() {
 }
 
 #[tokio::test]
+async fn server_preserves_sensitive_pseudo_header_flags() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+
+    let client = async move {
+        client.assert_server_handshake().await;
+        client
+            .send_frame(
+                frames::headers(1)
+                    .pseudo(frame::Pseudo {
+                        method: Method::GET.into(),
+                        scheme: Some(util::byte_str("https")),
+                        authority: Some(util::sensitive_byte_str("example.com")),
+                        path: Some(util::non_sensitive_byte_str("/secret")),
+                        ..Default::default()
+                    })
+                    .eos(),
+            )
+            .await;
+        client
+            .recv_frame(frames::headers(1).response(200).eos())
+            .await;
+        client
+            .send_frame(
+                frames::headers(3)
+                    .pseudo(frame::Pseudo {
+                        method: Method::GET.into(),
+                        scheme: Some(util::byte_str("https")),
+                        authority: Some(util::non_sensitive_byte_str("example.com")),
+                        path: Some(util::sensitive_byte_str("/secret")),
+                        ..Default::default()
+                    })
+                    .eos(),
+            )
+            .await;
+        client
+            .recv_frame(frames::headers(3).response(200).eos())
+            .await;
+    };
+
+    let h2 = async move {
+        let mut srv = server::handshake(io).await.expect("handshake");
+        for expected in [(true, false), (false, true)] {
+            let (request, mut stream) = srv.next().await.unwrap().unwrap();
+            assert_eq!(
+                request
+                    .extensions()
+                    .get::<ext::SensitiveAuthority>()
+                    .is_some(),
+                expected.0
+            );
+            assert_eq!(
+                request.extensions().get::<ext::SensitivePath>().is_some(),
+                expected.1
+            );
+            stream
+                .send_response(
+                    http::Response::builder().status(200).body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+        }
+        assert!(srv.next().await.is_none());
+    };
+
+    join(client, h2).await;
+}
+
+#[tokio::test]
 async fn consecutive_refusals_survive_write_backpressure() {
     // Allow only the initial SETTINGS (15 bytes) and its ACK (9 bytes).
     let (io, mut client) = mock::new_with_write_capacity(24);
@@ -600,7 +669,7 @@ async fn recv_invalid_authority() {
         .request("GET", "https://example.com/")
         .eos()
         .into();
-    bad_headers.pseudo_mut().authority = Some(bad_auth);
+    bad_headers.pseudo_mut().authority = Some(frame::Sensitivity::NotSensitive(bad_auth));
 
     let client = async move {
         let settings = client.assert_server_handshake().await;
@@ -1765,7 +1834,7 @@ async fn reject_extended_connect_request_without_scheme() {
         client
             .send_frame(frames::headers(1).pseudo(frame::Pseudo {
                 method: Method::CONNECT.into(),
-                path: util::byte_str("/").into(),
+                path: Some(frame::Sensitivity::NotSensitive(util::byte_str("/"))),
                 protocol: Protocol::from("the-bread-protocol").into(),
                 ..Default::default()
             }))
