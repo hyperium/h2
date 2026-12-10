@@ -191,6 +191,12 @@ impl Send {
         debug_assert!(!frame.is_end_stream(),
             "Informational frames must not have end_stream flag set. Validation should happen at the internal send informational header streams.");
 
+        // The caller holds the streams/enqueue lock. Checking here makes a
+        // processed reset or final response atomic with informational enqueueing.
+        if !stream.state.is_send_headers() {
+            return Err(UserError::UnexpectedFrameType);
+        }
+
         // Queue the frame for sending WITHOUT changing stream state
         // This is the key difference from send_headers - we don't call stream.state.send_open()
         self.prioritize

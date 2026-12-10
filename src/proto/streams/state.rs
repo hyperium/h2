@@ -399,6 +399,18 @@ impl State {
         }
     }
 
+    /// Whether the send side is still awaiting its final headers.
+    pub fn is_send_headers(&self) -> bool {
+        matches!(
+            self.inner,
+            Idle | Open {
+                local: AwaitingHeaders,
+                ..
+            } | HalfClosedRemote(AwaitingHeaders)
+                | ReservedLocal
+        )
+    }
+
     pub fn is_send_streaming(&self) -> bool {
         matches!(
             self.inner,
@@ -508,6 +520,44 @@ impl fmt::Debug for State {
 mod tests {
     use super::*;
     use http::HeaderMap;
+
+    #[test]
+    fn informational_headers_require_awaiting_final_headers() {
+        for inner in [
+            Idle,
+            ReservedLocal,
+            Open {
+                local: AwaitingHeaders,
+                remote: Streaming,
+            },
+            HalfClosedRemote(AwaitingHeaders),
+        ] {
+            let state = State { inner };
+            assert!(state.is_send_headers());
+            let mut final_state = state.clone();
+            final_state.send_open(false).unwrap();
+            assert!(!final_state.is_send_headers());
+            // Checking informational eligibility never consumes the final slot.
+            assert!(state.is_send_headers());
+        }
+        for inner in [
+            ReservedRemote,
+            Open {
+                local: Streaming,
+                remote: Streaming,
+            },
+            HalfClosedRemote(Streaming),
+            HalfClosedLocal(AwaitingHeaders),
+            Closed(Cause::EndStream),
+            Closed(Cause::ScheduledLibraryReset(Reason::CANCEL)),
+            Closed(Cause::Error(Error::remote_reset(
+                StreamId::from(1),
+                Reason::CANCEL,
+            ))),
+        ] {
+            assert!(!State { inner }.is_send_headers());
+        }
+    }
 
     #[test]
     fn recv_reset_preserves_received_end_stream() {
