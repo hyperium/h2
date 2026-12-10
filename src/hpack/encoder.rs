@@ -1,4 +1,4 @@
-use super::table::{Index, Table};
+use super::table::{index_static, Index, Table};
 use super::{huffman, Header};
 
 use bytes::{BufMut, BytesMut};
@@ -111,6 +111,20 @@ impl Encoder {
 
         for header in headers {
             match header.reify() {
+                // Sensitive headers must be emitted as never-indexed literals
+                // and must never participate in the dynamic table.
+                Ok(header) if header.is_sensitive() => {
+                    let last = Index::NotIndexed(header.clone());
+                    match index_static(&header) {
+                        Some((idx, _)) => encode_int(idx, 4, 0b0001_0000, dst),
+                        None => {
+                            dst.put_u8(0b0001_0000);
+                            encode_str(header.name().as_slice(), dst);
+                        }
+                    }
+                    encode_str(header.value_slice(), dst);
+                    last_index = Some(last);
+                }
                 // The header has an associated name. In which case, try to
                 // index it in the table.
                 Ok(header) => {
@@ -533,9 +547,12 @@ mod test {
         };
         let res = encode(&mut encoder, vec![header]);
 
-        assert_eq!(&[0b11111, 47], &res[..2]);
-        assert_eq!(0x80 | 4, res[2]);
-        assert_eq!("12345", huff_decode(&res[3..]));
+        assert_eq!(res[0], 0b10000);
+        let name_len = (res[1] & 0x7f) as usize;
+        assert_eq!("my-password", huff_decode(&res[2..2 + name_len]));
+        let value_len_idx = 2 + name_len;
+        assert_eq!(0x80 | 4, res[value_len_idx]);
+        assert_eq!("12345", huff_decode(&res[value_len_idx + 1..]));
     }
 
     #[test]
@@ -553,10 +570,12 @@ mod test {
             value,
         };
         let res = encode(&mut encoder, vec![sensitive]);
-        assert!(
-            res.starts_with(&[0b0001_1111, 47]),
-            "sensitive dynamic match must be a never-indexed literal: {res:?}"
+        assert_eq!(
+            res[0], 0b0001_0000,
+            "sensitive dynamic match must be never-indexed: {res:?}"
         );
+        let name_len = (res[1] & 0x7f) as usize;
+        assert_eq!("my-password", huff_decode(&res[2..2 + name_len]));
         assert_eq!(&encode(&mut encoder, vec![public()])[..], &[0xbe]);
         assert_eq!(encoder.table.len(), 1);
     }

@@ -904,7 +904,7 @@ async fn recv_next_stream_id_updated_by_malformed_headers() {
         .request("GET", "https://example.com/")
         .eos()
         .into();
-    bad_headers.pseudo_mut().authority = Some(bad_auth);
+    bad_headers.pseudo_mut().authority = Some(frame::Sensitivity::NotSensitive(bad_auth));
 
     let client = async move {
         let settings = client.assert_server_handshake().await;

@@ -686,7 +686,7 @@ fn hash_header(header: &Header) -> HashValue {
 
 /// Checks the static table for the header. If found, returns the index and a
 /// boolean representing if the value matched as well.
-fn index_static(header: &Header) -> Option<(usize, bool)> {
+pub(super) fn index_static(header: &Header) -> Option<(usize, bool)> {
     match *header {
         Header::Field {
             ref name,
@@ -694,7 +694,7 @@ fn index_static(header: &Header) -> Option<(usize, bool)> {
         } => match *name {
             header::ACCEPT_CHARSET => Some((15, false)),
             header::ACCEPT_ENCODING => {
-                if value == "gzip, deflate" {
+                if value == "gzip, deflate" && !value.is_sensitive() {
                     Some((16, true))
                 } else {
                     Some((16, false))
@@ -747,7 +747,7 @@ fn index_static(header: &Header) -> Option<(usize, bool)> {
             header::WWW_AUTHENTICATE => Some((61, false)),
             _ => None,
         },
-        Header::Authority(_) => Some((1, false)),
+        Header::Authority(_) | Header::SensitiveAuthority(_) => Some((1, false)),
         Header::Method(ref v) => match *v {
             Method::GET => Some((2, true)),
             Method::POST => Some((3, true)),
@@ -761,6 +761,10 @@ fn index_static(header: &Header) -> Option<(usize, bool)> {
         Header::Path(ref v) => match &**v {
             "/" => Some((4, true)),
             "/index.html" => Some((5, true)),
+            _ => Some((4, false)),
+        },
+        Header::SensitivePath(ref v) => match &**v {
+            "/index.html" => Some((5, false)),
             _ => Some((4, false)),
         },
         Header::Protocol(..) => None,

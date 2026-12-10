@@ -137,7 +137,7 @@
 
 use crate::codec::{Codec, SendError, UserError};
 use crate::ext::Protocol;
-use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
+use crate::frame::{Headers, Pseudo, Reason, Sensitivity, Settings, StreamId};
 use crate::proto::{self, Error};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
 
@@ -1647,6 +1647,8 @@ impl Peer {
         id: StreamId,
         request: Request<()>,
         protocol: Option<Protocol>,
+        sensitive_authority: bool,
+        sensitive_path: bool,
         end_of_stream: bool,
     ) -> Result<Headers, SendError> {
         use http::request::Parts;
@@ -1667,6 +1669,24 @@ impl Peer {
         // Build the set pseudo header set. All requests will include `method`
         // and `path`.
         let mut pseudo = Pseudo::request(method, uri, protocol);
+        if sensitive_authority {
+            if let Some(authority) = pseudo.authority.take() {
+                pseudo.authority = Some(match authority {
+                    Sensitivity::NotSensitive(value) | Sensitivity::Sensitive(value) => {
+                        Sensitivity::Sensitive(value)
+                    }
+                });
+            }
+        }
+        if sensitive_path {
+            if let Some(path) = pseudo.path.take() {
+                pseudo.path = Some(match path {
+                    Sensitivity::NotSensitive(value) | Sensitivity::Sensitive(value) => {
+                        Sensitivity::Sensitive(value)
+                    }
+                });
+            }
+        }
 
         if pseudo.scheme.is_none() {
             // If the scheme is not set, then there are a two options.
