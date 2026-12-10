@@ -386,6 +386,7 @@ mod tests {
 
     fn counts_config() -> Config {
         Config {
+            max_header_list_size: None,
             initial_max_send_streams: 0,
             local_max_buffer_size: 0,
             local_next_stream_id: 2.into(),

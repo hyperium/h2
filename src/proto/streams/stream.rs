@@ -100,6 +100,12 @@ pub(super) struct Stream {
     /// Frames pending for this stream to read
     pub pending_recv: buffer::Deque,
 
+    /// Number of informational responses queued in pending_recv.
+    pub(super) pending_informational: u8,
+
+    /// Decoded header-list size of queued informational responses.
+    pub(super) pending_informational_bytes: usize,
+
     /// When the RecvStream drop occurs, no data should be received.
     pub is_recv: bool,
 
@@ -195,6 +201,8 @@ impl Stream {
             reset_at: None,
             next_reset_expire: None,
             pending_recv: buffer::Deque::new(),
+            pending_informational: 0,
+            pending_informational_bytes: 0,
             is_recv: true,
             allow_empty_data: true,
             recv_task: None,
