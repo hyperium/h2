@@ -1356,6 +1356,11 @@ mod tests {
         assert!(stream.pending_recv.is_empty());
         assert_eq!(stream.in_flight_recv_data, 0);
         assert_eq!(recv.in_flight_data, 0);
+
+        // With the `unstable` feature, a dropped `Store` asserts that it holds
+        // no streams.
+        stream.unlink();
+        stream.remove();
     }
 }
 
