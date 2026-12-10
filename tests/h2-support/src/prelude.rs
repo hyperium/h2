@@ -3,6 +3,7 @@ pub use h2;
 
 pub use h2::client;
 pub use h2::ext::Protocol;
+pub use h2::ext::{SensitiveAuthority, SensitivePath};
 pub use h2::frame::StreamId;
 pub use h2::server;
 pub use h2::*;

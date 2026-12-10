@@ -4,8 +4,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use h2::frame::{BytesStr, Sensitivity};
+
 pub fn byte_str(s: &str) -> h2::frame::BytesStr {
     h2::frame::BytesStr::try_from(Bytes::copy_from_slice(s.as_bytes())).unwrap()
+}
+
+pub fn non_sensitive_byte_str(s: &str) -> Sensitivity<BytesStr> {
+    Sensitivity::NotSensitive(byte_str(s))
+}
+
+pub fn sensitive_byte_str(s: &str) -> Sensitivity<BytesStr> {
+    Sensitivity::Sensitive(byte_str(s))
 }
 
 pub async fn concat(mut body: h2::RecvStream) -> Result<Bytes, h2::Error> {

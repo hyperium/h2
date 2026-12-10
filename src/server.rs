@@ -116,7 +116,7 @@
 //! [`TcpListener`]: https://docs.rs/tokio-core/0.1/tokio_core/net/struct.TcpListener.html
 
 use crate::codec::{Codec, UserError};
-use crate::frame::{self, Pseudo, PushPromiseHeaderError, Reason, Settings, StreamId};
+use crate::frame::{self, Pseudo, PushPromiseHeaderError, Reason, Sensitivity, Settings, StreamId};
 use crate::proto::{self, Config, Error, Prioritized};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
 
@@ -1668,6 +1668,14 @@ impl proto::Peer for Peer {
     ) -> Result<Self::Poll, Error> {
         use http::{uri, Version};
 
+        let sensitive_authority = pseudo.authority.as_ref().map_or(false, |authority| {
+            matches!(authority, Sensitivity::Sensitive(_))
+        });
+        let sensitive_path = pseudo
+            .path
+            .as_ref()
+            .map_or(false, |path| matches!(path, Sensitivity::Sensitive(_)));
+
         let mut b = Request::builder();
 
         macro_rules! malformed {
@@ -1707,6 +1715,9 @@ impl proto::Peer for Peer {
         // A request translated from HTTP/1 must not include the :authority
         // header
         if let Some(authority) = pseudo.authority {
+            let authority = match authority {
+                Sensitivity::NotSensitive(v) | Sensitivity::Sensitive(v) => v,
+            };
             let maybe_authority = uri::Authority::from_maybe_shared(authority.clone().into_inner());
             parts.authority = Some(maybe_authority.or_else(|why| {
                 malformed!(
@@ -1747,6 +1758,9 @@ impl proto::Peer for Peer {
             }
 
             // This cannot be empty
+            let path = match path {
+                Sensitivity::NotSensitive(v) | Sensitivity::Sensitive(v) => v,
+            };
             if path.is_empty() {
                 malformed!("malformed headers: missing path");
             }
@@ -1772,6 +1786,15 @@ impl proto::Peer for Peer {
         };
 
         *request.headers_mut() = fields;
+
+        if sensitive_authority {
+            request
+                .extensions_mut()
+                .insert(crate::ext::SensitiveAuthority);
+        }
+        if sensitive_path {
+            request.extensions_mut().insert(crate::ext::SensitivePath);
+        }
 
         Ok(request)
     }
