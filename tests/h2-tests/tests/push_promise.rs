@@ -570,7 +570,7 @@ async fn recv_push_promise_skipped_stream_id() {
             frames::push_promise(1, 2).request("GET", "https://http2.akamai.com/style.css"),
         )
         .await;
-        srv.recv_frame(frames::go_away(0).protocol_error()).await;
+        srv.recv_frame(frames::go_away(4).protocol_error()).await;
     };
 
     let h2 = async move {
@@ -632,7 +632,7 @@ async fn recv_push_promise_dup_stream_id() {
             frames::push_promise(1, 2).request("GET", "https://http2.akamai.com/style.css"),
         )
         .await;
-        srv.recv_frame(frames::go_away(0).protocol_error()).await;
+        srv.recv_frame(frames::go_away(2).protocol_error()).await;
     };
 
     let h2 = async move {

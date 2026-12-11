@@ -43,7 +43,7 @@ async fn serve(socket: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 async fn handle_request(
-    mut request: Request<RecvStream>,
+    mut request: Request<RecvStream<server::Peer>>,
     mut respond: SendResponse<Bytes>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     println!("GOT request: {:?}", request);

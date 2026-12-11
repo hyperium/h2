@@ -57,6 +57,24 @@
 //! returns `Ready`. At this point, the underlying socket has been closed and no
 //! further work needs to be done.
 //!
+//! # Graceful shutdown
+//!
+//! Call [`Connection::graceful_shutdown`] to stop sending new requests, allow
+//! active streams to finish, and close the connection. The connection must
+//! continue to be polled until it resolves.
+//!
+//! ```no_run
+//! # use h2::client;
+//! # use tokio::net::TcpStream;
+//! # async fn doc() -> Result<(), Box<dyn std::error::Error>> {
+//! let tcp = TcpStream::connect("127.0.0.1:5928").await?;
+//! let (_send_request, mut conn) = client::handshake(tcp).await?;
+//! conn.graceful_shutdown();
+//! conn.await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! The easiest way to ensure that the [`Connection`] instance gets polled is to
 //! submit the [`Connection`] instance to an [executor]. The executor will then
 //! manage polling the connection until the connection is complete.
@@ -126,6 +144,7 @@
 //! [Managing the connection]: #managing-the-connection
 //! [`Connection`]: struct.Connection.html
 //! [`Connection::poll`]: struct.Connection.html#method.poll
+//! [`Connection::graceful_shutdown`]: struct.Connection.html#method.graceful_shutdown
 //! [`SendRequest::send_request`]: struct.SendRequest.html#method.send_request
 //! [`MAX_CONCURRENT_STREAMS`]: http://httpwg.org/specs/rfc7540.html#SettingValues
 //! [`SendRequest`]: struct.SendRequest.html
@@ -174,7 +193,7 @@ use tracing::Instrument;
 /// [`Error`]: ../struct.Error.html
 pub struct SendRequest<B: Buf> {
     inner: proto::Streams<B, Peer>,
-    pending: Option<proto::OpaqueStreamRef>,
+    pending: Option<proto::OpaqueStreamRef<Peer>>,
 }
 
 /// Returns a `SendRequest` instance once it is ready to send at least one
@@ -236,7 +255,7 @@ pub struct Connection<T, B: Buf = Bytes> {
 #[derive(Debug)]
 #[must_use = "futures do nothing unless polled"]
 pub struct ResponseFuture {
-    inner: proto::OpaqueStreamRef,
+    inner: proto::OpaqueStreamRef<Peer>,
     push_promise_consumed: bool,
 }
 
@@ -266,7 +285,7 @@ pub struct PushPromise {
 #[derive(Debug)]
 #[must_use = "streams do nothing unless polled"]
 pub struct PushPromises {
-    inner: proto::OpaqueStreamRef,
+    inner: proto::OpaqueStreamRef<Peer>,
 }
 
 /// Builds client connections with custom configuration values.
@@ -350,8 +369,10 @@ pub struct Builder {
     data_frame_budget: proto::DataFrameBudget,
 }
 
-#[derive(Debug)]
-pub(crate) struct Peer;
+/// Internal client role marker used by statically typed stream handles.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Peer;
 
 // ===== impl SendRequest =====
 
@@ -518,7 +539,7 @@ where
         &mut self,
         request: Request<()>,
         end_of_stream: bool,
-    ) -> Result<(ResponseFuture, SendStream<B>), crate::Error> {
+    ) -> Result<(ResponseFuture, SendStream<B, Peer>), crate::Error> {
         self.inner
             .send_request(request, end_of_stream, self.pending.as_ref())
             .map_err(Into::into)
@@ -1410,6 +1431,27 @@ where
         self.inner.set_target_window_size(size);
     }
 
+    /// Initiates a graceful shutdown.
+    ///
+    /// Idempotently stops accepting new requests and sends a `GOAWAY` frame
+    /// with `NO_ERROR`. From the moment this method is called, `send_request`
+    /// and `ready` return an error for which
+    /// [`Error::is_connection_shutting_down`] is true.
+    ///
+    /// Active streams, including request bodies, are allowed to finish, so
+    /// shutdown is not immediate when streams remain. The caller must keep
+    /// polling the `Connection` until it resolves.
+    ///
+    /// `Last-Stream-ID` is computed internally as the highest processed server
+    /// push stream ID (even), or zero if none has been processed. Processing
+    /// includes observing a valid `PUSH_PROMISE`, even if the application later
+    /// cancels that push with `RST_STREAM(CANCEL)`; the server is not required
+    /// to retry a cancelled push on a new connection. No PING/RTT phase is
+    /// used, so pushes already in flight but not yet processed may be excluded.
+    pub fn graceful_shutdown(&mut self) {
+        self.inner.go_away_gracefully_client();
+    }
+
     /// Set a new `INITIAL_WINDOW_SIZE` setting (in octets) for stream-level
     /// flow control for received data.
     ///
@@ -1508,7 +1550,7 @@ where
 // ===== impl ResponseFuture =====
 
 impl Future for ResponseFuture {
-    type Output = Result<Response<RecvStream>, crate::Error>;
+    type Output = Result<Response<RecvStream<Peer>>, crate::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let (parts, _) = ready!(self.inner.poll_response(cx))?.into_parts();
@@ -1622,7 +1664,7 @@ impl PushPromise {
 // ===== impl PushedResponseFuture =====
 
 impl Future for PushedResponseFuture {
-    type Output = Result<Response<RecvStream>, crate::Error>;
+    type Output = Result<Response<RecvStream<Peer>>, crate::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.inner).poll(cx)
@@ -1709,18 +1751,18 @@ impl Peer {
 
 impl proto::Peer for Peer {
     type Poll = Response<()>;
+    type GracefulShutdownState = bool;
 
     const NAME: &'static str = "Client";
+    const IS_SERVER: bool = false;
 
-    fn r#dyn() -> proto::DynPeer {
-        proto::DynPeer::Client
+    fn mark_graceful_shutdown(state: &mut Self::GracefulShutdownState) {
+        *state = true;
     }
 
-    /*
-    fn is_server() -> bool {
-        false
+    fn graceful_shutdown_started(state: &Self::GracefulShutdownState) -> bool {
+        *state
     }
-    */
 
     fn convert_poll_message(
         pseudo: Pseudo,

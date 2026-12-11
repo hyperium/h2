@@ -4,7 +4,7 @@ use super::{
 };
 use crate::codec::UserError;
 use crate::frame::{self, Reason};
-use crate::proto::{self, Error, Initiator};
+use crate::proto::{self, Error, Initiator, Peer};
 
 use bytes::Buf;
 use tokio::io::AsyncWrite;
@@ -77,6 +77,10 @@ impl Send {
         Ok(stream_id)
     }
 
+    pub fn has_pending_open_streams(&self) -> bool {
+        self.prioritize.has_pending_open_streams()
+    }
+
     fn check_headers(fields: &http::HeaderMap) -> Result<(), UserError> {
         // 8.1.2.2. Connection-Specific Header Fields
         if fields.contains_key(http::header::CONNECTION)
@@ -122,12 +126,12 @@ impl Send {
         Ok(())
     }
 
-    pub fn send_headers<B>(
+    pub fn send_headers<P: Peer, B>(
         &mut self,
         frame: frame::Headers,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) -> Result<(), UserError> {
         tracing::trace!(
@@ -144,7 +148,7 @@ impl Send {
         stream.state.send_open(end_stream)?;
 
         let mut pending_open = false;
-        if counts.peer().is_local_init(frame.stream_id()) && !stream.is_pending_push {
+        if counts.is_local_init(frame.stream_id()) && !stream.is_pending_push {
             self.prioritize.queue_open(stream);
             pending_open = true;
         }
@@ -169,12 +173,12 @@ impl Send {
 
     /// Send interim informational headers (1xx responses) without changing stream state.
     /// This allows multiple interim informational responses to be sent before the final response.
-    pub fn send_interim_informational_headers<B>(
+    pub fn send_interim_informational_headers<P: Peer, B>(
         &mut self,
         frame: frame::Headers,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        _counts: &mut Counts,
+        _counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) -> Result<(), UserError> {
         tracing::trace!(
@@ -200,13 +204,13 @@ impl Send {
     }
 
     /// Send an explicit RST_STREAM frame
-    pub fn send_reset<B>(
+    pub fn send_reset<P: Peer, B>(
         &mut self,
         reason: Reason,
         initiator: Initiator,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) {
         let is_reset = stream.state.is_reset();
@@ -276,11 +280,11 @@ impl Send {
         self.prioritize.reclaim_all_capacity(stream, counts);
     }
 
-    pub fn schedule_implicit_reset(
+    pub fn schedule_implicit_reset<P: Peer>(
         &mut self,
         stream: &mut store::Ptr,
         reason: Reason,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) {
         if stream.state.is_closed() {
@@ -294,12 +298,12 @@ impl Send {
         self.prioritize.schedule_send(stream, task);
     }
 
-    pub fn send_data<B>(
+    pub fn send_data<P: Peer, B>(
         &mut self,
         frame: frame::Data<B>,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) -> Result<(), UserError>
     where
@@ -309,12 +313,12 @@ impl Send {
             .send_data(frame, buffer, stream, counts, task)
     }
 
-    pub fn send_trailers<B>(
+    pub fn send_trailers<P: Peer, B>(
         &mut self,
         frame: frame::Headers,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) -> Result<(), UserError> {
         // Trailers are carried in a HEADERS frame and are therefore subject to the
@@ -344,11 +348,11 @@ impl Send {
         Ok(())
     }
 
-    pub fn buffer_pending<T, B>(
+    pub fn buffer_pending<P: Peer, T, B>(
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
@@ -371,11 +375,11 @@ impl Send {
     }
 
     /// Request capacity to send data
-    pub fn reserve_capacity(
+    pub fn reserve_capacity<P: Peer>(
         &mut self,
         capacity: WindowSize,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) {
         self.prioritize.reserve_capacity(capacity, stream, counts)
     }
@@ -428,22 +432,22 @@ impl Send {
         }
     }
 
-    pub fn recv_connection_window_update(
+    pub fn recv_connection_window_update<P: Peer>(
         &mut self,
         frame: frame::WindowUpdate,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) -> Result<(), Reason> {
         self.prioritize
             .recv_connection_window_update(frame.size_increment(), store, counts)
     }
 
-    pub fn recv_stream_window_update<B>(
+    pub fn recv_stream_window_update<P: Peer, B>(
         &mut self,
         sz: WindowSize,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) -> Result<(), Reason> {
         if let Err(e) = self.prioritize.recv_stream_window_update(sz, stream) {
@@ -484,23 +488,23 @@ impl Send {
         Ok(())
     }
 
-    pub fn handle_error<B>(
+    pub fn handle_error<P: Peer, B>(
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) {
         // Clear all pending outbound frames
         self.prioritize.clear_queue(buffer, stream);
         self.prioritize.reclaim_all_capacity(stream, counts);
     }
 
-    pub fn apply_remote_settings<B>(
+    pub fn apply_remote_settings<P: Peer, B>(
         &mut self,
         settings: &frame::Settings,
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) -> Result<(), Error> {
         if let Some(val) = settings.is_extended_connect_protocol_enabled() {
@@ -619,7 +623,7 @@ impl Send {
         Ok(())
     }
 
-    pub fn clear_queues(&mut self, store: &mut Store, counts: &mut Counts) {
+    pub fn clear_queues<P: Peer>(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         self.prioritize.clear_pending_capacity(store, counts);
         self.prioritize.clear_pending_send(store, counts);
         self.prioritize.clear_pending_open(store, counts);

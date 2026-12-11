@@ -54,8 +54,8 @@
 //!
 //! # Shutting down the server
 //!
-//! Graceful shutdown of the server is [not yet
-//! implemented](https://github.com/hyperium/h2/issues/69).
+//! Use [`Connection::graceful_shutdown`] to stop accepting new requests,
+//! finish active streams, and then close the connection.
 //!
 //! # Example
 //!
@@ -282,7 +282,7 @@ pub struct Builder {
 /// [module]: index.html
 #[derive(Debug)]
 pub struct SendResponse<B: Buf> {
-    inner: proto::StreamRef<B>,
+    inner: proto::StreamRef<B, Peer>,
 }
 
 /// Send a response to a promised request
@@ -331,8 +331,10 @@ struct ReadPreface<T, B> {
     pos: usize,
 }
 
-#[derive(Debug)]
-pub(crate) struct Peer;
+/// Internal server role marker used by statically typed stream handles.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct Peer;
 
 const PREFACE: [u8; 24] = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -417,7 +419,7 @@ where
     /// Accept the next incoming request on this connection.
     pub async fn accept(
         &mut self,
-    ) -> Option<Result<(Request<RecvStream>, SendResponse<B>), crate::Error>> {
+    ) -> Option<Result<(Request<RecvStream<Peer>>, SendResponse<B>), crate::Error>> {
         crate::poll_fn(move |cx| self.poll_accept(cx)).await
     }
 
@@ -425,7 +427,7 @@ where
     pub fn poll_accept(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<(Request<RecvStream>, SendResponse<B>), crate::Error>>> {
+    ) -> Poll<Option<Result<(Request<RecvStream<Peer>>, SendResponse<B>), crate::Error>>> {
         // Always try to advance the internal state. Getting Pending also is
         // needed to allow this function to return Pending.
         if self.poll_closed(cx)?.is_ready() {
@@ -606,7 +608,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     B: Buf,
 {
-    type Item = Result<(Request<RecvStream>, SendResponse<B>), crate::Error>;
+    type Item = Result<(Request<RecvStream<Peer>>, SendResponse<B>), crate::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.poll_accept(cx)
@@ -1272,7 +1274,7 @@ impl<B: Buf> SendResponse<B> {
         &mut self,
         response: Response<()>,
         end_of_stream: bool,
-    ) -> Result<SendStream<B>, crate::Error> {
+    ) -> Result<SendStream<B, Peer>, crate::Error> {
         self.inner
             .send_response(response, end_of_stream)
             .map(|_| SendStream::new(self.inner.clone()))
@@ -1364,7 +1366,7 @@ impl<B: Buf> SendPushedResponse<B> {
         &mut self,
         response: Response<()>,
         end_of_stream: bool,
-    ) -> Result<SendStream<B>, crate::Error> {
+    ) -> Result<SendStream<B, Peer>, crate::Error> {
         self.inner.send_response(response, end_of_stream)
     }
 
@@ -1648,17 +1650,15 @@ impl Peer {
 
 impl proto::Peer for Peer {
     type Poll = Request<()>;
+    type GracefulShutdownState = ();
 
     const NAME: &'static str = "Server";
+    const IS_SERVER: bool = true;
 
-    /*
-    fn is_server() -> bool {
-        true
-    }
-    */
+    fn mark_graceful_shutdown(_: &mut Self::GracefulShutdownState) {}
 
-    fn r#dyn() -> proto::DynPeer {
-        proto::DynPeer::Server
+    fn graceful_shutdown_started(_: &Self::GracefulShutdownState) -> bool {
+        false
     }
 
     fn convert_poll_message(

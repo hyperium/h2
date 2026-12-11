@@ -95,7 +95,7 @@ async fn serve(socket: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
 }
 
 async fn handle_request(
-    mut request: Request<RecvStream>,
+    mut request: Request<RecvStream<server::Peer>>,
     mut respond: SendResponse<Bytes>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let body = request.body_mut();
@@ -259,7 +259,7 @@ async fn serve_write_contention(
 }
 
 async fn handle_write_contention_request(
-    mut request: Request<RecvStream>,
+    mut request: Request<RecvStream<server::Peer>>,
     mut respond: SendResponse<Bytes>,
     config: WriteContentionConfig,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -282,7 +282,7 @@ async fn handle_write_contention_request(
 }
 
 async fn send_chunk(
-    send: &mut h2::SendStream<Bytes>,
+    send: &mut h2::SendStream<Bytes, server::Peer>,
     chunk: Bytes,
     end_of_stream: bool,
 ) -> Result<(), h2::Error> {
@@ -303,7 +303,7 @@ async fn send_chunk(
 }
 
 struct Capacity<'a> {
-    send: &'a mut h2::SendStream<Bytes>,
+    send: &'a mut h2::SendStream<Bytes, server::Peer>,
 }
 
 impl Future for Capacity<'_> {
