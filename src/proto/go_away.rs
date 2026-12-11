@@ -90,6 +90,10 @@ impl GoAway {
         self.going_away.is_some()
     }
 
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn is_user_initiated(&self) -> bool {
         self.is_user_initiated
     }

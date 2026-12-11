@@ -45,6 +45,8 @@ pub(super) struct Prioritize {
     /// futures library.
     pending_open: store::Queue<stream::NextOpen>,
 
+    pending_open_count: usize,
+
     /// Connection level flow control governing sent data
     flow: FlowControl,
 
@@ -97,6 +99,7 @@ impl Prioritize {
             pending_send: store::Queue::new(),
             pending_capacity: store::Queue::new(),
             pending_open: store::Queue::new(),
+            pending_open_count: 0,
             flow,
             last_opened_id: StreamId::ZERO,
             in_flight_data_frame: InFlightData::Nothing,
@@ -138,16 +141,22 @@ impl Prioritize {
     }
 
     pub fn queue_open(&mut self, stream: &mut store::Ptr) {
-        self.pending_open.push(stream);
+        if self.pending_open.push(stream) {
+            self.pending_open_count += 1;
+        }
+    }
+
+    pub fn has_pending_open_streams(&self) -> bool {
+        self.pending_open_count != 0
     }
 
     /// Send a data frame
-    pub fn send_data<B>(
+    pub fn send_data<P: Peer, B>(
         &mut self,
         frame: frame::Data<B>,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         task: &mut Option<Waker>,
     ) -> Result<(), UserError>
     where
@@ -222,11 +231,11 @@ impl Prioritize {
     }
 
     /// Request capacity to send data
-    pub fn reserve_capacity(
+    pub fn reserve_capacity<P: Peer>(
         &mut self,
         capacity: WindowSize,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) {
         let span = tracing::trace_span!(
             "reserve_capacity",
@@ -312,11 +321,11 @@ impl Prioritize {
         Ok(())
     }
 
-    pub fn recv_connection_window_update(
+    pub fn recv_connection_window_update<P: Peer>(
         &mut self,
         inc: WindowSize,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) -> Result<(), Reason> {
         // Update the connection's window
         self.flow.inc_window(inc)?;
@@ -327,7 +336,11 @@ impl Prioritize {
 
     /// Reclaim all capacity assigned to the stream and re-assign it to the
     /// connection
-    pub fn reclaim_all_capacity(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
+    pub fn reclaim_all_capacity<P: Peer>(
+        &mut self,
+        stream: &mut store::Ptr,
+        counts: &mut Counts<P>,
+    ) {
         let available = stream.send_flow.available().as_size();
         if available > 0 {
             // TODO: proper error handling
@@ -340,7 +353,11 @@ impl Prioritize {
 
     /// Reclaim just reserved capacity, not buffered capacity, and re-assign
     /// it to the connection
-    pub fn reclaim_reserved_capacity(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
+    pub fn reclaim_reserved_capacity<P: Peer>(
+        &mut self,
+        stream: &mut store::Ptr,
+        counts: &mut Counts<P>,
+    ) {
         // only reclaim reserved capacity that isn't already buffered
         if stream.send_flow.available().as_size() as usize > stream.buffered_send_data {
             let reserved =
@@ -357,7 +374,7 @@ impl Prioritize {
         }
     }
 
-    pub fn clear_pending_capacity(&mut self, store: &mut Store, counts: &mut Counts) {
+    pub fn clear_pending_capacity<P: Peer>(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         let span = tracing::trace_span!("clear_pending_capacity");
         let _e = span.enter();
         while let Some(stream) = self.pending_capacity.pop(store) {
@@ -367,11 +384,11 @@ impl Prioritize {
         }
     }
 
-    pub fn assign_connection_capacity<R>(
+    pub fn assign_connection_capacity<P: Peer, R>(
         &mut self,
         inc: WindowSize,
         store: &mut R,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) where
         R: Resolve,
     {
@@ -505,11 +522,11 @@ impl Prioritize {
         }
     }
 
-    pub fn buffer_pending<T, B>(
+    pub fn buffer_pending<P: Peer, T, B>(
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
@@ -683,7 +700,7 @@ impl Prioritize {
         }
     }
 
-    pub fn clear_pending_send(&mut self, store: &mut Store, counts: &mut Counts) {
+    pub fn clear_pending_send<P: Peer>(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         while let Some(mut stream) = self.pending_send.pop(store) {
             if let Some(reason) = stream.state.get_scheduled_reset() {
                 stream.set_reset(reason, Initiator::Library);
@@ -692,18 +709,19 @@ impl Prioritize {
         }
     }
 
-    pub fn clear_pending_open(&mut self, store: &mut Store, counts: &mut Counts) {
+    pub fn clear_pending_open<P: Peer>(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         while let Some(stream) = self.pending_open.pop(store) {
+            self.pending_open_count -= 1;
             counts.transition_after(stream);
         }
     }
 
-    fn pop_frame<B>(
+    fn pop_frame<P: Peer, B>(
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
         max_len: usize,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) -> Option<Frame<Prioritized<B>>>
     where
         B: Buf,
@@ -891,15 +909,16 @@ impl Prioritize {
         }
     }
 
-    fn pop_pending_open<'s>(
+    fn pop_pending_open<'s, P: Peer>(
         &mut self,
         store: &'s mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) -> Option<store::Ptr<'s>> {
         tracing::trace!("schedule_pending_open");
         // check for any pending open streams
         if counts.can_inc_num_send_streams() {
             if let Some(mut stream) = self.pending_open.pop(store) {
+                self.pending_open_count -= 1;
                 tracing::trace!("schedule_pending_open; stream={:?}", stream.id);
 
                 counts.inc_num_send_streams(&mut stream);

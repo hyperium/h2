@@ -3,7 +3,7 @@ use crate::codec::UserError;
 use crate::frame::{PushPromiseHeaderError, Reason, DEFAULT_INITIAL_WINDOW_SIZE};
 use crate::proto;
 
-use http::{HeaderMap, Request, Response};
+use http::{HeaderMap, Request};
 
 use std::cmp::Ordering;
 use std::io;
@@ -11,7 +11,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
 #[derive(Debug)]
-pub(super) struct Recv {
+pub(super) struct Recv<P>
+where
+    P: Peer,
+{
     /// Initial window size of remote initiated streams
     init_window_sz: WindowSize,
 
@@ -49,7 +52,7 @@ pub(super) struct Recv {
     reset_duration: Duration,
 
     /// Holds frames that are waiting to be read
-    buffer: Buffer<Event>,
+    buffer: Buffer<Event<P>>,
 
     /// If push promises are allowed to be received.
     is_push_enabled: bool,
@@ -59,11 +62,15 @@ pub(super) struct Recv {
 }
 
 #[derive(Debug)]
-pub(super) enum Event {
-    Headers(peer::PollMessage),
+pub(super) enum Event<P>
+where
+    P: Peer,
+{
+    Headers(P::Poll),
+    PushedRequest(Request<()>),
     Data(DataEvent),
     Trailers(HeaderMap),
-    InformationalHeaders(peer::PollMessage),
+    InformationalHeaders(P::Poll),
 }
 
 #[derive(Debug)]
@@ -90,9 +97,12 @@ pub(super) enum DataFrameAccounting {
     UseEmptyDataAllowance,
 }
 
-impl Recv {
-    pub fn new(peer: peer::Dyn, config: &Config) -> Self {
-        let next_stream_id = if peer.is_server() { 1 } else { 2 };
+impl<P> Recv<P>
+where
+    P: Peer,
+{
+    pub fn new(config: &Config) -> Self {
+        let next_stream_id = if P::IS_SERVER { 1 } else { 2 };
 
         let mut flow = FlowControl::new();
 
@@ -136,9 +146,9 @@ impl Recv {
         &mut self,
         id: StreamId,
         mode: Open,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) -> Result<Option<StreamId>, Error> {
-        counts.peer().ensure_can_open(id, mode)?;
+        P::ensure_can_open(id, mode)?;
 
         let next_id = self.next_stream_id()?;
         if id < next_id {
@@ -162,7 +172,7 @@ impl Recv {
         &mut self,
         frame: frame::Headers,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) -> Result<(), RecvHeaderBlockError> {
         tracing::trace!("opening stream; init_window={}", self.init_window_sz);
         let is_initial = stream.state.recv_open(&frame)?;
@@ -171,7 +181,8 @@ impl Recv {
         // out of `ReservedRemote`. As a result, `recv_open` reports each of them
         // as initial. Only account for the stream once.
         if is_initial {
-            if frame.stream_id() > self.last_processed_id {
+            let is_peer_initiated = !P::is_local_init(frame.stream_id());
+            if is_peer_initiated && frame.stream_id() > self.last_processed_id {
                 self.last_processed_id = frame.stream_id();
             }
 
@@ -247,23 +258,18 @@ impl Recv {
         let stream_id = frame.stream_id();
         let (pseudo, fields) = frame.into_parts();
 
-        if pseudo.protocol.is_some()
-            && counts.peer().is_server()
-            && !self.is_extended_connect_protocol_enabled
-        {
+        if pseudo.protocol.is_some() && P::IS_SERVER && !self.is_extended_connect_protocol_enabled {
             proto_err!(stream: "cannot use :protocol if extended connect protocol is disabled; stream={:?}", stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
         }
 
-        if pseudo.status.is_some() && counts.peer().is_server() {
+        if pseudo.status.is_some() && P::IS_SERVER {
             proto_err!(stream: "cannot use :status header for requests; stream={:?}", stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR).into());
         }
 
         if !pseudo.is_informational() {
-            let message = counts
-                .peer()
-                .convert_poll_message(pseudo, fields, stream_id)?;
+            let message = P::convert_poll_message(pseudo, fields, stream_id)?;
 
             // Push the frame onto the stream's recv buffer
             stream
@@ -273,7 +279,7 @@ impl Recv {
 
             // Only servers can receive a headers frame that initiates the stream.
             // This is verified in `Streams` before calling this function.
-            if counts.peer().is_server() {
+            if P::IS_SERVER {
                 // Correctness: never push a stream to `pending_accept` without having the
                 // corresponding headers frame pushed to `stream.pending_recv`.
                 self.pending_accept.push(stream);
@@ -281,9 +287,7 @@ impl Recv {
         } else {
             // This is an informational response (1xx status code)
             // Convert to response and store it for polling
-            let message = counts
-                .peer()
-                .convert_poll_message(pseudo, fields, stream_id)?;
+            let message = P::convert_poll_message(pseudo, fields, stream_id)?;
 
             tracing::trace!("Received informational response: stream_id={:?}", stream_id);
 
@@ -304,11 +308,9 @@ impl Recv {
     ///
     /// Panics if `stream.pending_recv` has no `Event::Headers` queued.
     ///
-    pub fn take_request(&mut self, stream: &mut store::Ptr) -> Request<()> {
-        use super::peer::PollMessage::*;
-
+    pub fn take_request(&mut self, stream: &mut store::Ptr) -> P::Poll {
         match stream.pending_recv.pop_front(&mut self.buffer) {
-            Some(Event::Headers(Server(request))) => request,
+            Some(Event::Headers(request)) => request,
             _ => unreachable!("server stream queue must start with Headers"),
         }
     }
@@ -319,12 +321,10 @@ impl Recv {
         cx: &Context,
         stream: &mut store::Ptr,
     ) -> Poll<Option<Result<(Request<()>, store::Key), proto::Error>>> {
-        use super::peer::PollMessage::*;
-
         let mut ppp = stream.pending_push_promises.take();
         let pushed = ppp.pop(stream.store_mut()).map(|mut pushed| {
             match pushed.pending_recv.pop_front(&mut self.buffer) {
-                Some(Event::Headers(Server(headers))) => (headers, pushed.key()),
+                Some(Event::PushedRequest(headers)) => (headers, pushed.key()),
                 // When frames are pushed into the queue, it is verified that
                 // the first frame is a HEADERS frame.
                 _ => panic!("Headers not set on pushed stream"),
@@ -350,13 +350,11 @@ impl Recv {
         &mut self,
         cx: &Context,
         stream: &mut store::Ptr,
-    ) -> Poll<Result<Response<()>, proto::Error>> {
-        use super::peer::PollMessage::*;
-
+    ) -> Poll<Result<P::Poll, proto::Error>> {
         // Skip over any interim informational headers to find the main response
         loop {
             match stream.pending_recv.pop_front(&mut self.buffer) {
-                Some(Event::Headers(Client(response))) => return Poll::Ready(Ok(response)),
+                Some(Event::Headers(response)) => return Poll::Ready(Ok(response)),
                 Some(Event::InformationalHeaders(_)) => {
                     tracing::trace!("Skipping informational response in poll_response - should be consumed via poll_informational; stream_id={:?}", stream.id);
                     continue;
@@ -383,21 +381,19 @@ impl Recv {
         &mut self,
         cx: &Context,
         stream: &mut store::Ptr,
-    ) -> Poll<Option<Result<Response<()>, proto::Error>>> {
-        use super::peer::PollMessage::*;
-
+    ) -> Poll<Option<Result<P::Poll, proto::Error>>> {
         // Try to pop the front event and check if it's an informational response
         // If it's not, we put it back
         if let Some(event) = stream.pending_recv.pop_front(&mut self.buffer) {
             match event {
-                Event::Headers(Client(response)) => {
+                Event::Headers(response) => {
                     // Final response
                     stream
                         .pending_recv
-                        .push_front(&mut self.buffer, Event::Headers(Client(response)));
+                        .push_front(&mut self.buffer, Event::Headers(response));
                     return Poll::Ready(None);
                 }
-                Event::InformationalHeaders(Client(response)) => {
+                Event::InformationalHeaders(response) => {
                     // Found an informational response, return it
                     return Poll::Ready(Some(Ok(response)));
                 }
@@ -507,7 +503,7 @@ impl Recv {
         &mut self,
         stream: &mut store::Ptr,
         task: &mut Option<Waker>,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) {
         debug_assert_eq!(stream.ref_count, 0);
 
@@ -897,12 +893,17 @@ impl Recv {
             return Err(Error::library_reset(promised_id, Reason::PROTOCOL_ERROR));
         }
 
-        use super::peer::PollMessage::*;
         stream
             .pending_recv
-            .push_back(&mut self.buffer, Event::Headers(Server(req)));
+            .push_back(&mut self.buffer, Event::PushedRequest(req));
         stream.notify_recv();
         stream.notify_push();
+        // A valid PUSH_PROMISE is processed for GOAWAY purposes once the
+        // client has queued it for the application, even if it is later
+        // cancelled with RST_STREAM(CANCEL).
+        if promised_id > self.last_processed_id {
+            self.last_processed_id = promised_id;
+        }
         Ok(())
     }
 
@@ -927,7 +928,7 @@ impl Recv {
         &mut self,
         frame: frame::Reset,
         stream: &mut Stream,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) -> Result<(), Error> {
         // Reseting a stream that the user hasn't accepted is possible,
         // but should be done with care. These streams will continue
@@ -989,7 +990,7 @@ impl Recv {
         &mut self,
         stream: &mut Stream,
         task: &mut Option<Waker>,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) {
         let mut to_release: WindowSize = 0;
         while let Some(event) = stream.pending_recv.pop_front(&mut self.buffer) {
@@ -1058,7 +1059,7 @@ impl Recv {
     }
 
     /// Add a locally reset stream to queue to be eventually reaped.
-    pub fn enqueue_reset_expiration(&mut self, stream: &mut store::Ptr, counts: &mut Counts) {
+    pub fn enqueue_reset_expiration(&mut self, stream: &mut store::Ptr, counts: &mut Counts<P>) {
         if !stream.state.is_local_error() || stream.is_pending_reset_expiration() {
             return;
         }
@@ -1080,7 +1081,7 @@ impl Recv {
         self.pending_reset_expired.push(stream);
     }
 
-    pub fn clear_expired_reset_streams(&mut self, store: &mut Store, counts: &mut Counts) {
+    pub fn clear_expired_reset_streams(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         if !self.pending_reset_expired.is_empty() {
             let now = Instant::now();
             let reset_duration = self.reset_duration;
@@ -1101,7 +1102,7 @@ impl Recv {
         &mut self,
         clear_pending_accept: bool,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
     ) {
         self.clear_stream_window_update_queue(store, counts);
         self.clear_all_reset_streams(store, counts);
@@ -1111,7 +1112,7 @@ impl Recv {
         }
     }
 
-    fn clear_stream_window_update_queue(&mut self, store: &mut Store, counts: &mut Counts) {
+    fn clear_stream_window_update_queue(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         while let Some(stream) = self.pending_window_updates.pop(store) {
             counts.transition(stream, |_, stream| {
                 tracing::trace!("clear_stream_window_update_queue; stream={:?}", stream.id);
@@ -1120,14 +1121,14 @@ impl Recv {
     }
 
     /// Called on EOF
-    fn clear_all_reset_streams(&mut self, store: &mut Store, counts: &mut Counts) {
+    fn clear_all_reset_streams(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         while let Some(stream) = self.pending_reset_expired.pop(store) {
             counts.dec_num_reset_streams();
             counts.transition_after(stream);
         }
     }
 
-    fn clear_all_pending_accept(&mut self, store: &mut Store, counts: &mut Counts) {
+    fn clear_all_pending_accept(&mut self, store: &mut Store, counts: &mut Counts<P>) {
         while let Some(stream) = self.pending_accept.pop(store) {
             counts.transition_after(stream);
         }
@@ -1136,7 +1137,7 @@ impl Recv {
     pub fn buffer_pending<T, B>(
         &mut self,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
@@ -1190,7 +1191,7 @@ impl Recv {
     pub fn send_stream_window_updates<T, B>(
         &mut self,
         store: &mut Store,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
@@ -1330,7 +1331,7 @@ mod tests {
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
         };
-        let mut recv = Recv::new(peer::Dyn::Server, &config);
+        let mut recv = Recv::<crate::server::Peer>::new(&config);
         let mut store = Store::new();
         let mut stream = store.insert(
             StreamId::from(1),
@@ -1350,12 +1351,14 @@ mod tests {
         stream.in_flight_recv_data = DEFAULT_INITIAL_WINDOW_SIZE;
         recv.in_flight_data = DEFAULT_INITIAL_WINDOW_SIZE;
 
-        let mut counts = Counts::new(peer::Dyn::Server, &config);
+        let mut counts = Counts::<crate::server::Peer>::new(&config);
         recv.clear_recv_buffer(&mut stream, &mut None, &mut counts);
 
         assert!(stream.pending_recv.is_empty());
         assert_eq!(stream.in_flight_recv_data, 0);
         assert_eq!(recv.in_flight_data, 0);
+        stream.unlink();
+        stream.remove();
     }
 }
 

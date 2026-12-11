@@ -1662,7 +1662,7 @@ async fn client_update_initial_window_size() {
         conn.set_target_window_size(window_size);
 
         // We'll never release_capacity back...
-        async fn data(body: &mut h2::RecvStream, expect: &str) {
+        async fn data(body: &mut h2::RecvStream<client::Peer>, expect: &str) {
             let buf = body.data().await.expect(expect).expect(expect);
             assert_eq!(buf.len(), 16_384, "{}", expect);
         }
@@ -1761,7 +1761,7 @@ async fn client_decrease_initial_window_size() {
     let client = async move {
         let (mut client, mut conn) = client::handshake(io).await.unwrap();
 
-        async fn req(client: &mut client::SendRequest<Bytes>) -> h2::RecvStream {
+        async fn req(client: &mut client::SendRequest<Bytes>) -> h2::RecvStream<client::Peer> {
             let res_fut = client.get("https://http2.akamai.com/");
 
             // Use some of the recv window
@@ -1773,7 +1773,7 @@ async fn client_decrease_initial_window_size() {
             body
         }
 
-        async fn data(body: &mut h2::RecvStream, expect: &str) {
+        async fn data(body: &mut h2::RecvStream<client::Peer>, expect: &str) {
             let buf = body.data().await.expect(expect).expect(expect);
             assert_eq!(buf.len(), 100, "{}", expect);
         }

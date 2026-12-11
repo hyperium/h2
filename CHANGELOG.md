@@ -1,3 +1,8 @@
+# Unreleased
+
+* Add client-side graceful connection shutdown (#69).
+* Statically specialize stream handles by client or server role; explicit stream type annotations now include the corresponding role marker.
+
 # 0.4.21 (November 24, 2026)
 
 * Change default max concurrent reset stream to be based on max concurrent streams, or otherwise a much larger default.

@@ -90,6 +90,12 @@ impl Error {
         matches!(self.kind, Kind::GoAway(..))
     }
 
+    /// Returns true if a new stream was rejected because the connection is
+    /// shutting down.
+    pub fn is_connection_shutting_down(&self) -> bool {
+        matches!(self.kind, Kind::User(UserError::ConnectionShuttingDown))
+    }
+
     /// Returns true if the error is from a `RST_STREAM`.
     pub fn is_reset(&self) -> bool {
         matches!(self.kind, Kind::Reset(..))

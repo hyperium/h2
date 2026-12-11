@@ -45,6 +45,9 @@ where
     /// Pending GOAWAY frames to write.
     go_away: GoAway,
 
+    /// Peer-specific graceful shutdown state.
+    graceful_shutdown: P::GracefulShutdownState,
+
     /// A refused stream to reset before receiving another frame.
     pending_refusal: Option<StreamId>,
 
@@ -64,12 +67,15 @@ where
     _phantom: PhantomData<P>,
 }
 
-struct DynConnection<'a, B: Buf = Bytes> {
+struct ConnectionRef<'a, P, B: Buf = Bytes>
+where
+    P: Peer,
+{
     state: &'a mut State,
 
     go_away: &'a mut GoAway,
 
-    streams: DynStreams<'a, B>,
+    streams: StreamsRef<'a, B, P>,
 
     error: &'a mut Option<frame::GoAway>,
 
@@ -171,6 +177,7 @@ where
                 state: State::Open,
                 error: None,
                 go_away: GoAway::new(),
+                graceful_shutdown: P::GracefulShutdownState::default(),
                 pending_refusal: None,
                 ping_pong: PingPong::new(),
                 settings: Settings::new(config.settings),
@@ -251,12 +258,38 @@ where
     ///
     /// This will return `Some(reason)` if the connection should be closed
     /// afterwards. If this is a graceful shutdown, this returns `None`.
-    fn poll_go_away(&mut self, cx: &mut Context) -> Poll<Option<io::Result<Reason>>> {
-        self.inner.go_away.send_pending_go_away(cx, &mut self.codec)
+    fn poll_go_away(&mut self, cx: &mut Context) -> Poll<Result<Option<Reason>, Error>> {
+        let client_go_away_pending = !P::IS_SERVER
+            && P::graceful_shutdown_started(&self.inner.graceful_shutdown)
+            && self.inner.go_away.is_pending();
+
+        if client_go_away_pending {
+            ready!(self.drain_before_client_go_away(cx))?;
+        }
+
+        match ready!(self.inner.go_away.send_pending_go_away(cx, &mut self.codec)) {
+            Some(Ok(reason)) => Poll::Ready(Ok(Some(reason))),
+            Some(Err(err)) => Poll::Ready(Err(err.into())),
+            None => Poll::Ready(Ok(None)),
+        }
+    }
+
+    fn drain_before_client_go_away(&mut self, cx: &mut Context) -> Poll<Result<(), Error>> {
+        tracing::trace!(
+            pending_open_streams = self.inner.streams.has_pending_open_streams(),
+            "draining client frames before GOAWAY"
+        );
+        ready!(self.codec.flush(cx))?;
+        ready!(self
+            .inner
+            .settings
+            .poll_send(cx, &mut self.codec, &mut self.inner.streams,))?;
+        ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
+        Poll::Ready(Ok(()))
     }
 
     pub fn go_away_from_user(&mut self, e: Reason) {
-        self.inner.as_dyn().go_away_from_user(e)
+        self.inner.as_ref().go_away_from_user(e)
     }
 
     fn take_error(&mut self, ours: Reason, initiator: Initiator) -> Result<(), Error> {
@@ -299,8 +332,12 @@ where
     pub fn maybe_close_connection_if_no_streams(&mut self) {
         // If we poll() and realize that there are no streams or references
         // then we can close the connection by transitioning to GOAWAY
-        if !self.inner.streams.has_streams_or_other_references() {
-            self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
+        // Client graceful shutdown has already computed the correct
+        // Last-Stream-ID; an immediate GOAWAY here could replace it.
+        if !P::graceful_shutdown_started(&self.inner.graceful_shutdown)
+            && !self.inner.streams.has_streams_or_other_references()
+        {
+            self.inner.as_ref().go_away_now(Reason::NO_ERROR);
         }
     }
 
@@ -352,7 +389,7 @@ where
                                 || self.inner.go_away.should_close_on_idle())
                                 && !self.inner.streams.has_streams()
                             {
-                                self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
+                                self.inner.as_ref().go_away_now(Reason::NO_ERROR);
                                 continue;
                             }
 
@@ -366,7 +403,7 @@ where
                         }
                     }
 
-                    self.inner.as_dyn().handle_poll2_result(result)?
+                    self.inner.as_ref().handle_poll2_result(result)?
                 }
                 State::Closing(reason, initiator) => {
                     tracing::trace!("connection closing after flush");
@@ -394,9 +431,8 @@ where
         loop {
             // First, ensure that the `Connection` is able to receive a frame
             //
-            // The order here matters:
-            // - poll_go_away may buffer a graceful shutdown GOAWAY frame
-            // - If it has, we've also added a PING to be sent in poll_ready
+            // poll_go_away drains pending client frames and SETTINGS before
+            // writing the graceful GOAWAY.
             if let Some(reason) = ready!(self.poll_go_away(cx)?) {
                 if self.inner.go_away.should_close_now() {
                     if self.inner.go_away.is_user_initiated() {
@@ -407,7 +443,6 @@ where
                         return Poll::Ready(Err(Error::library_go_away(reason)));
                     }
                 }
-                // Only NO_ERROR should be waiting for idle
                 debug_assert_eq!(
                     reason,
                     Reason::NO_ERROR,
@@ -418,7 +453,7 @@ where
 
             match self
                 .inner
-                .as_dyn()
+                .as_ref()
                 .recv_frame(ready!(Pin::new(&mut self.codec).poll_next(cx)?))?
             {
                 ReceivedFrame::Settings(frame) => {
@@ -450,7 +485,7 @@ where
     P: Peer,
     B: Buf,
 {
-    fn as_dyn(&mut self) -> DynConnection<'_, B> {
+    fn as_ref(&mut self) -> ConnectionRef<'_, P, B> {
         let ConnectionInner {
             state,
             go_away,
@@ -459,8 +494,8 @@ where
             ping_pong,
             ..
         } = self;
-        let streams = streams.as_dyn();
-        DynConnection {
+        let streams = streams.as_ref();
+        ConnectionRef {
             state,
             go_away,
             streams,
@@ -470,31 +505,31 @@ where
     }
 }
 
-impl<B> DynConnection<'_, B>
+impl<P, B> ConnectionRef<'_, P, B>
 where
+    P: Peer,
     B: Buf,
 {
     fn go_away(&mut self, id: StreamId, e: Reason) {
-        let frame = frame::GoAway::new(id, e);
-        self.streams.send_go_away(id);
+        let frame = P::go_away(id, e);
+        if P::IS_SERVER {
+            self.streams.send_go_away(frame.last_stream_id());
+        }
         self.go_away.go_away(frame);
     }
 
     fn go_away_now(&mut self, e: Reason) {
-        let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::new(last_processed_id, e);
+        let frame = P::go_away(self.streams.last_processed_id(), e);
         self.go_away.go_away_now(frame);
     }
 
     fn go_away_now_data(&mut self, e: Reason, data: Bytes) {
-        let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::with_debug_data(last_processed_id, e, data);
+        let frame = P::go_away_with_debug_data(self.streams.last_processed_id(), e, data);
         self.go_away.go_away_now(frame);
     }
 
     fn go_away_from_user(&mut self, e: Reason) {
-        let last_processed_id = self.streams.last_processed_id();
-        let frame = frame::GoAway::new(last_processed_id, e);
+        let frame = P::go_away(self.streams.last_processed_id(), e);
         self.go_away.go_away_from_user(frame);
 
         // Notify all streams of reason we're abruptly closing.
@@ -554,7 +589,7 @@ where
                 // See https://github.com/hyperium/hyper/issues/3427
                 if self.streams.is_buffer_empty()
                     && matches!(kind, io::ErrorKind::UnexpectedEof)
-                    && (self.streams.is_server()
+                    && (P::IS_SERVER
                         || self.error.as_ref().map(|f| f.reason() == Reason::NO_ERROR)
                             == Some(true))
                 {
@@ -673,6 +708,22 @@ where
     pub(crate) fn streams(&self) -> &Streams<B, client::Peer> {
         &self.inner.streams
     }
+
+    pub fn go_away_gracefully_client(&mut self) {
+        if !matches!(self.inner.state, State::Open) || self.inner.go_away.is_going_away() {
+            return;
+        }
+
+        self.inner.streams.stop_accepting_streams();
+        client::Peer::mark_graceful_shutdown(&mut self.inner.graceful_shutdown);
+
+        // Client-initiated streams are odd; only processed server pushes
+        // contribute an even stream ID to the client GOAWAY.
+        let last_processed_id = self.inner.streams.as_ref().last_processed_id();
+        self.inner
+            .as_ref()
+            .go_away(last_processed_id, Reason::NO_ERROR);
+    }
 }
 
 impl<T, B> Connection<T, server::Peer, B>
@@ -680,11 +731,10 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     B: Buf,
 {
-    pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
+    pub fn next_incoming(&mut self) -> Option<StreamRef<B, server::Peer>> {
         self.inner.streams.next_incoming()
     }
 
-    // Graceful shutdown only makes sense for server peers.
     pub fn go_away_gracefully(&mut self) {
         if self.inner.go_away.is_going_away() {
             // No reason to start a new one.
@@ -702,7 +752,7 @@ where
         // > send another GOAWAY frame with an updated last stream identifier.
         // > This ensures that a connection can be cleanly shut down without
         // > losing requests.
-        self.inner.as_dyn().go_away(StreamId::MAX, Reason::NO_ERROR);
+        self.inner.as_ref().go_away(StreamId::MAX, Reason::NO_ERROR);
 
         // We take the advice of waiting 1 RTT literally, and wait
         // for a pong before proceeding.

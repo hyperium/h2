@@ -38,10 +38,8 @@ impl Budget {
 }
 
 #[derive(Debug)]
-pub(super) struct Counts {
-    /// Acting as a client or server. This allows us to track which values to
-    /// inc / dec.
-    peer: peer::Dyn,
+pub(super) struct Counts<P: Peer> {
+    _peer: std::marker::PhantomData<P>,
 
     /// Maximum number of locally initiated streams
     max_send_streams: usize,
@@ -88,11 +86,11 @@ pub(super) struct Counts {
     num_recv_empty_data_frames: usize,
 }
 
-impl Counts {
+impl<P: Peer> Counts<P> {
     /// Create a new `Counts` using the provided configuration values.
-    pub fn new(peer: peer::Dyn, config: &Config) -> Self {
+    pub fn new(config: &Config) -> Self {
         Counts {
-            peer,
+            _peer: std::marker::PhantomData,
             max_send_streams: config.initial_max_send_streams,
             num_send_streams: 0,
             max_recv_streams: config.remote_max_initiated.unwrap_or(usize::MAX),
@@ -168,9 +166,8 @@ impl Counts {
         self.max_send_streams <= (self.num_send_streams + 1)
     }
 
-    /// Returns the current peer
-    pub fn peer(&self) -> peer::Dyn {
-        self.peer
+    pub fn is_local_init(&self, id: StreamId) -> bool {
+        P::is_local_init(id)
     }
 
     pub fn has_streams(&self) -> bool {
@@ -352,7 +349,7 @@ impl Counts {
     fn dec_num_streams(&mut self, stream: &mut store::Ptr) {
         assert!(stream.is_counted);
 
-        if self.peer.is_local_init(stream.id) {
+        if P::is_local_init(stream.id) {
             assert!(self.num_send_streams > 0);
             self.num_send_streams -= 1;
             stream.is_counted = false;
@@ -369,7 +366,7 @@ impl Counts {
     }
 }
 
-impl Drop for Counts {
+impl<P: Peer> Drop for Counts<P> {
     fn drop(&mut self) {
         use std::thread;
 
@@ -401,8 +398,8 @@ mod tests {
         }
     }
 
-    fn counts() -> Counts {
-        Counts::new(peer::Dyn::Server, &counts_config())
+    fn counts() -> Counts<crate::server::Peer> {
+        Counts::<crate::server::Peer>::new(&counts_config())
     }
 
     #[test]
@@ -441,26 +438,20 @@ mod tests {
 
     #[test]
     fn auto_budget_tracks_target_window_and_configured_budget_does_not() {
-        let mut auto = Counts::new(
-            peer::Dyn::Server,
-            &Config {
-                data_frame_budget: DataFrameBudget::Auto,
-                ..counts_config()
-            },
-        );
+        let mut auto = Counts::<crate::server::Peer>::new(&Config {
+            data_frame_budget: DataFrameBudget::Auto,
+            ..counts_config()
+        });
         auto.set_target_connection_window_size(1024 * 1024);
         assert_eq!(auto.data_frame_budget.max, 512 * 1024);
         for _ in 0..1_000 {
             auto.record_data_frame(171).unwrap();
         }
 
-        let mut configured = Counts::new(
-            peer::Dyn::Server,
-            &Config {
-                data_frame_budget: DataFrameBudget::Configured(123),
-                ..counts_config()
-            },
-        );
+        let mut configured = Counts::<crate::server::Peer>::new(&Config {
+            data_frame_budget: DataFrameBudget::Configured(123),
+            ..counts_config()
+        });
         configured.set_target_connection_window_size(1024 * 1024);
         assert_eq!(configured.data_frame_budget.max, 123);
     }

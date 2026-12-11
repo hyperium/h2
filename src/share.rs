@@ -94,8 +94,12 @@ use std::task::{Context, Poll};
 /// [`send_trailers`]: #method.send_trailers
 /// [`send_reset`]: #method.send_reset
 #[derive(Debug)]
-pub struct SendStream<B> {
-    inner: proto::StreamRef<B>,
+#[allow(private_bounds)]
+pub struct SendStream<B, P = crate::client::Peer>
+where
+    P: proto::Peer,
+{
+    inner: proto::StreamRef<B, P>,
 }
 
 /// A stream identifier, as described in [Section 5.1.1] of RFC 7540.
@@ -135,8 +139,12 @@ impl From<StreamId> for u32 {
 /// [`FlowControl`]: struct.FlowControl.html
 /// [`Stream`]: https://docs.rs/futures/0.1/futures/stream/trait.Stream.html
 #[must_use = "streams do nothing unless polled"]
-pub struct RecvStream {
-    inner: FlowControl,
+#[allow(private_bounds)]
+pub struct RecvStream<P = crate::client::Peer>
+where
+    P: proto::Peer,
+{
+    inner: FlowControl<P>,
 }
 
 /// A handle to release window capacity to a remote stream.
@@ -192,8 +200,12 @@ pub struct RecvStream {
 /// [flow control]: ../index.html#flow-control
 /// [`release_capacity`]: struct.FlowControl.html#method.release_capacity
 #[derive(Clone, Debug)]
-pub struct FlowControl {
-    inner: proto::OpaqueStreamRef,
+#[allow(private_bounds)]
+pub struct FlowControl<P = crate::client::Peer>
+where
+    P: proto::Peer,
+{
+    inner: proto::OpaqueStreamRef<P>,
 }
 
 /// A handle to send and receive PING frames with the peer.
@@ -219,8 +231,9 @@ pub struct Pong {
 
 // ===== impl SendStream =====
 
-impl<B: Buf> SendStream<B> {
-    pub(crate) fn new(inner: proto::StreamRef<B>) -> Self {
+#[allow(private_bounds)]
+impl<B: Buf, P: proto::Peer> SendStream<B, P> {
+    pub(crate) fn new(inner: proto::StreamRef<B, P>) -> Self {
         SendStream { inner }
     }
 
@@ -403,8 +416,9 @@ impl StreamId {
 }
 // ===== impl RecvStream =====
 
-impl RecvStream {
-    pub(crate) fn new(inner: FlowControl) -> Self {
+#[allow(private_bounds)]
+impl<P: proto::Peer> RecvStream<P> {
+    pub(crate) fn new(inner: FlowControl<P>) -> Self {
         RecvStream { inner }
     }
 
@@ -446,7 +460,7 @@ impl RecvStream {
     /// Get a mutable reference to this stream's `FlowControl`.
     ///
     /// It can be used immediately, or cloned to be used later.
-    pub fn flow_control(&mut self) -> &mut FlowControl {
+    pub fn flow_control(&mut self) -> &mut FlowControl<P> {
         &mut self.inner
     }
 
@@ -461,7 +475,7 @@ impl RecvStream {
 }
 
 #[cfg(feature = "stream")]
-impl futures_core::Stream for RecvStream {
+impl<P: proto::Peer> futures_core::Stream for RecvStream<P> {
     type Item = Result<Bytes, crate::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -469,7 +483,7 @@ impl futures_core::Stream for RecvStream {
     }
 }
 
-impl fmt::Debug for RecvStream {
+impl<P: proto::Peer> fmt::Debug for RecvStream<P> {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         fmt.debug_struct("RecvStream")
             .field("inner", &self.inner)
@@ -477,7 +491,7 @@ impl fmt::Debug for RecvStream {
     }
 }
 
-impl Drop for RecvStream {
+impl<P: proto::Peer> Drop for RecvStream<P> {
     fn drop(&mut self) {
         // Eagerly clear any received DATA frames now, since its no longer
         // possible to retrieve them. However, this will be called
@@ -490,8 +504,9 @@ impl Drop for RecvStream {
 
 // ===== impl FlowControl =====
 
-impl FlowControl {
-    pub(crate) fn new(inner: proto::OpaqueStreamRef) -> Self {
+#[allow(private_bounds)]
+impl<P: proto::Peer> FlowControl<P> {
+    pub(crate) fn new(inner: proto::OpaqueStreamRef<P>) -> Self {
         FlowControl { inner }
     }
 

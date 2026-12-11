@@ -4,7 +4,7 @@ use super::{Buffer, BufferStatus, Config, Counts, Prioritized, Recv, Send, Strea
 use crate::codec::{Codec, SendError, UserError};
 use crate::ext::Protocol;
 use crate::frame::{self, Frame, Reason};
-use crate::proto::{peer, Error, Initiator, Open, Peer, WindowSize};
+use crate::proto::{Error, Initiator, Open, Peer, WindowSize};
 use crate::{client, proto, server};
 
 use bytes::{Buf, Bytes};
@@ -22,7 +22,7 @@ where
 {
     /// Holds most of the connection and stream related state for processing
     /// HTTP/2 frames associated with streams.
-    inner: Arc<Mutex<Inner>>,
+    inner: Arc<Mutex<Inner<P>>>,
 
     /// This is the queue of frames to be written to the wire. This is split out
     /// to avoid requiring a `B` generic on all public API types even if `B` is
@@ -37,15 +37,16 @@ where
     _p: ::std::marker::PhantomData<P>,
 }
 
-// Like `Streams` but with a `peer::Dyn` field instead of a static `P: Peer` type parameter.
-// Ensures that the methods only get one instantiation, instead of two (client and server)
 #[derive(Debug)]
-pub(crate) struct DynStreams<'a, B> {
-    inner: &'a Mutex<Inner>,
+pub(crate) struct StreamsRef<'a, B, P>
+where
+    P: Peer,
+{
+    inner: &'a Mutex<Inner<P>>,
 
     send_buffer: &'a SendBuffer<B>,
 
-    peer: peer::Dyn,
+    _peer: std::marker::PhantomData<P>,
 }
 
 /// Outcome of receiving a frame that can open a stream.
@@ -60,14 +61,20 @@ pub(crate) enum RecvOutcome {
 
 /// Reference to the stream state
 #[derive(Debug)]
-pub(crate) struct StreamRef<B> {
-    opaque: OpaqueStreamRef,
+pub(crate) struct StreamRef<B, P>
+where
+    P: Peer,
+{
+    opaque: OpaqueStreamRef<P>,
     send_buffer: Arc<SendBuffer<B>>,
 }
 
 /// Reference to the stream state that hides the send data chunk generic
-pub(crate) struct OpaqueStreamRef {
-    inner: Arc<Mutex<Inner>>,
+pub(crate) struct OpaqueStreamRef<P>
+where
+    P: Peer,
+{
+    inner: Arc<Mutex<Inner<P>>>,
     key: store::Key,
 }
 
@@ -76,12 +83,18 @@ pub(crate) struct OpaqueStreamRef {
 ///
 /// TODO: better name
 #[derive(Debug)]
-struct Inner {
+struct Inner<P>
+where
+    P: Peer,
+{
     /// Tracks send & recv stream concurrency.
-    counts: Counts,
+    counts: Counts<P>,
+
+    /// Whether locally initiated streams may still be opened.
+    accept_new_streams: bool,
 
     /// Connection level state and performs actions on streams
-    actions: Actions,
+    actions: Actions<P>,
 
     /// Stores stream state
     store: Store,
@@ -91,9 +104,12 @@ struct Inner {
 }
 
 #[derive(Debug)]
-struct Actions {
+struct Actions<P>
+where
+    P: Peer,
+{
     /// Manages state transitions initiated by receiving frames
-    recv: Recv,
+    recv: Recv<P>,
 
     /// Manages state transitions initiated by sending frames
     send: Send,
@@ -119,10 +135,8 @@ where
     P: Peer,
 {
     pub fn new(config: Config) -> Self {
-        let peer = P::r#dyn();
-
         Streams {
-            inner: Inner::new(peer, config),
+            inner: Inner::new(config),
             send_buffer: Arc::new(SendBuffer::new()),
             _p: ::std::marker::PhantomData,
         }
@@ -139,7 +153,7 @@ where
         Ok(())
     }
 
-    pub fn next_incoming(&mut self) -> Option<StreamRef<B>> {
+    pub fn next_incoming(&mut self) -> Option<StreamRef<B, P>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
         me.actions.recv.next_incoming(&mut me.store).map(|key| {
@@ -266,8 +280,8 @@ where
         &mut self,
         mut request: Request<()>,
         end_of_stream: bool,
-        pending: Option<&OpaqueStreamRef>,
-    ) -> Result<(StreamRef<B>, bool), SendError> {
+        pending: Option<&OpaqueStreamRef<P>>,
+    ) -> Result<(StreamRef<B, P>, bool), SendError> {
         use super::stream::ContentLength;
         use http::Method;
 
@@ -287,6 +301,10 @@ where
         let mut send_buffer = self.send_buffer.inner.lock().unwrap();
         let send_buffer = &mut *send_buffer;
 
+        if !me.accept_new_streams {
+            return Err(UserError::ConnectionShuttingDown.into());
+        }
+
         me.actions.ensure_no_conn_error()?;
         me.actions.send.ensure_next_stream_id()?;
 
@@ -302,7 +320,7 @@ where
             }
         }
 
-        if me.counts.peer().is_server() {
+        if P::IS_SERVER {
             // Servers cannot open streams. PushPromise must first be reserved.
             return Err(UserError::UnexpectedFrameType.into());
         }
@@ -359,6 +377,31 @@ where
         ))
     }
 
+    pub fn stop_accepting_streams(&mut self) {
+        let mut me = self.inner.lock().unwrap();
+
+        if me.accept_new_streams {
+            me.accept_new_streams = false;
+
+            // Wake only readiness waiters for streams that have not opened
+            // yet; active stream senders must continue without an error.
+            me.store.for_each(|mut stream| {
+                if stream.is_pending_open {
+                    stream.notify_send();
+                }
+            });
+        }
+    }
+
+    pub fn has_pending_open_streams(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .actions
+            .send
+            .has_pending_open_streams()
+    }
+
     pub(crate) fn is_extended_connect_protocol_enabled(&self) -> bool {
         self.inner
             .lock()
@@ -379,25 +422,24 @@ where
     }
 }
 
-impl<B> DynStreams<'_, B> {
+impl<B, P> StreamsRef<'_, B, P>
+where
+    P: Peer,
+{
     pub fn is_buffer_empty(&self) -> bool {
         self.send_buffer.is_empty()
-    }
-
-    pub fn is_server(&self) -> bool {
-        self.peer.is_server()
     }
 
     /// Reports whether the connection must refuse the stream opened by the peer.
     pub fn recv_headers(&mut self, frame: frame::Headers) -> Result<RecvOutcome, Error> {
         let mut me = self.inner.lock().unwrap();
 
-        me.recv_headers(self.peer, self.send_buffer, frame)
+        me.recv_headers(self.send_buffer, frame)
     }
 
     pub fn recv_data(&mut self, frame: frame::Data) -> Result<(), Error> {
         let mut me = self.inner.lock().unwrap();
-        me.recv_data(self.peer, self.send_buffer, frame)
+        me.recv_data(self.send_buffer, frame)
     }
 
     pub fn recv_reset(&mut self, frame: frame::Reset) -> Result<(), Error> {
@@ -452,12 +494,16 @@ impl<B> DynStreams<'_, B> {
     }
 }
 
-impl Inner {
-    fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
+impl<P> Inner<P>
+where
+    P: Peer,
+{
+    fn new(config: Config) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Inner {
-            counts: Counts::new(peer, &config),
+            counts: Counts::new(&config),
+            accept_new_streams: true,
             actions: Actions {
-                recv: Recv::new(peer, &config),
+                recv: Recv::new(&config),
                 send: Send::new(&config),
                 task: None,
                 conn_error: None,
@@ -469,7 +515,6 @@ impl Inner {
 
     fn recv_headers<B>(
         &mut self,
-        peer: peer::Dyn,
         send_buffer: &SendBuffer<B>,
         frame: frame::Headers,
     ) -> Result<RecvOutcome, Error> {
@@ -494,10 +539,10 @@ impl Inner {
                 //
                 // Server: we can't reset a stream before having received
                 // the request headers, so don't allow.
-                if !peer.is_server() {
+                if !P::IS_SERVER {
                     // This may be response headers for a stream we've already
                     // forgotten about...
-                    if self.actions.may_have_forgotten_stream(peer, id) {
+                    if self.actions.may_have_forgotten_stream(id) {
                         tracing::debug!(
                             "recv_headers for old stream={:?}, sending STREAM_CLOSED",
                             id,
@@ -553,7 +598,7 @@ impl Inner {
                 match actions.recv.recv_headers(frame, stream, counts) {
                     Ok(()) => Ok(()),
                     Err(RecvHeaderBlockError::Oversize) => {
-                        if peer.is_server() {
+                        if P::IS_SERVER {
                             let mut resp = frame::Headers::new(
                                 stream.id,
                                 frame::Pseudo::response(
@@ -601,7 +646,6 @@ impl Inner {
 
     fn recv_data<B>(
         &mut self,
-        peer: peer::Dyn,
         send_buffer: &SendBuffer<B>,
         frame: frame::Data,
     ) -> Result<(), Error> {
@@ -628,7 +672,7 @@ impl Inner {
                     return Ok(());
                 }
 
-                if self.actions.may_have_forgotten_stream(peer, id) {
+                if self.actions.may_have_forgotten_stream(id) {
                     tracing::debug!("recv_data for old stream={:?}, sending STREAM_CLOSED", id,);
 
                     let sz = frame.flow_controlled_len();
@@ -717,7 +761,7 @@ impl Inner {
             None => {
                 // TODO: Are there other error cases?
                 self.actions
-                    .ensure_not_idle(self.counts.peer(), id)
+                    .ensure_not_idle(id)
                     .map_err(Error::library_go_away)?;
 
                 return Ok(());
@@ -786,7 +830,7 @@ impl Inner {
                 );
             } else {
                 self.actions
-                    .ensure_not_idle(self.counts.peer(), id)
+                    .ensure_not_idle(id)
                     .map_err(Error::library_go_away)?;
             }
         }
@@ -830,9 +874,8 @@ impl Inner {
 
         let err = Error::remote_go_away(frame.debug_data().clone(), frame.reason());
 
-        let peer = counts.peer();
         self.store.for_each(|stream| {
-            if stream.id > last_stream_id && peer.is_local_init(stream.id) {
+            if stream.id > last_stream_id && P::is_local_init(stream.id) {
                 counts.transition(stream, |counts, stream| {
                     actions.recv.handle_error(&err, &mut *stream);
                     actions.send.handle_error(send_buffer, stream, counts);
@@ -1060,7 +1103,7 @@ impl Inner {
                 //    stream in our store. Maybe that should be a connection
                 //    error instead? At least for now, we need to update what
                 //    our vision of the next stream is.
-                if self.counts.peer().is_local_init(id) {
+                if P::is_local_init(id) {
                     // We normally would open this stream, so update our
                     // next-send-id record.
                     self.actions.send.maybe_reset_next_stream_id(id);
@@ -1096,10 +1139,14 @@ where
     pub fn poll_pending_open(
         &mut self,
         cx: &Context,
-        pending: Option<&OpaqueStreamRef>,
+        pending: Option<&OpaqueStreamRef<client::Peer>>,
     ) -> Poll<Result<(), crate::Error>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
+
+        if !me.accept_new_streams {
+            return Poll::Ready(Err(UserError::ConnectionShuttingDown.into()));
+        }
 
         me.actions.ensure_no_conn_error()?;
         me.actions.send.ensure_next_stream_id()?;
@@ -1120,16 +1167,16 @@ impl<B, P> Streams<B, P>
 where
     P: Peer,
 {
-    pub fn as_dyn(&self) -> DynStreams<'_, B> {
+    pub fn as_ref(&self) -> StreamsRef<'_, B, P> {
         let Self {
             inner,
             send_buffer,
             _p,
         } = self;
-        DynStreams {
+        StreamsRef {
             inner,
             send_buffer,
-            peer: P::r#dyn(),
+            _peer: std::marker::PhantomData,
         }
     }
 
@@ -1137,7 +1184,7 @@ where
     ///
     /// A `Result` is returned to avoid panicking if the mutex is poisoned.
     pub fn recv_eof(&mut self, clear_pending_accept: bool) -> Result<(), ()> {
-        self.as_dyn().recv_eof(clear_pending_accept)
+        self.as_ref().recv_eof(clear_pending_accept)
     }
 
     pub(crate) fn max_send_streams(&self) -> usize {
@@ -1204,7 +1251,10 @@ where
 
 // ===== impl StreamRef =====
 
-impl<B> StreamRef<B> {
+impl<B, P> StreamRef<B, P>
+where
+    P: Peer,
+{
     pub fn send_data(&mut self, data: B, end_stream: bool) -> Result<(), UserError>
     where
         B: Buf,
@@ -1337,7 +1387,7 @@ impl<B> StreamRef<B> {
     pub fn send_push_promise(
         &mut self,
         mut request: Request<()>,
-    ) -> Result<StreamRef<B>, UserError> {
+    ) -> Result<StreamRef<B, P>, UserError> {
         // Clear before taking lock, incase extensions contain a StreamRef.
         request.extensions_mut().clear();
         let mut me = self.opaque.inner.lock().unwrap();
@@ -1397,7 +1447,7 @@ impl<B> StreamRef<B> {
     /// # Panics
     ///
     /// This function panics if the request isn't present.
-    pub fn take_request(&self) -> Request<()> {
+    pub fn take_request(&self) -> P::Poll {
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
 
@@ -1457,7 +1507,7 @@ impl<B> StreamRef<B> {
         me.actions.send.poll_reset(cx, &mut stream, mode)
     }
 
-    pub fn clone_to_opaque(&self) -> OpaqueStreamRef {
+    pub fn clone_to_opaque(&self) -> OpaqueStreamRef<P> {
         self.opaque.clone()
     }
 
@@ -1466,7 +1516,10 @@ impl<B> StreamRef<B> {
     }
 }
 
-impl<B> Clone for StreamRef<B> {
+impl<B, P> Clone for StreamRef<B, P>
+where
+    P: Peer,
+{
     fn clone(&self) -> Self {
         StreamRef {
             opaque: self.opaque.clone(),
@@ -1477,8 +1530,11 @@ impl<B> Clone for StreamRef<B> {
 
 // ===== impl OpaqueStreamRef =====
 
-impl OpaqueStreamRef {
-    fn new(inner: Arc<Mutex<Inner>>, stream: &mut store::Ptr) -> OpaqueStreamRef {
+impl<P> OpaqueStreamRef<P>
+where
+    P: Peer,
+{
+    fn new(inner: Arc<Mutex<Inner<P>>>, stream: &mut store::Ptr) -> OpaqueStreamRef<P> {
         stream.ref_inc();
         OpaqueStreamRef {
             inner,
@@ -1486,7 +1542,7 @@ impl OpaqueStreamRef {
         }
     }
     /// Called by a client to check for a received response.
-    pub fn poll_response(&mut self, cx: &Context) -> Poll<Result<Response<()>, proto::Error>> {
+    pub fn poll_response(&mut self, cx: &Context) -> Poll<Result<P::Poll, proto::Error>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
 
@@ -1499,7 +1555,7 @@ impl OpaqueStreamRef {
     pub fn poll_informational(
         &mut self,
         cx: &Context,
-    ) -> Poll<Option<Result<Response<()>, proto::Error>>> {
+    ) -> Poll<Option<Result<P::Poll, proto::Error>>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
 
@@ -1511,7 +1567,7 @@ impl OpaqueStreamRef {
     pub fn poll_pushed(
         &mut self,
         cx: &Context,
-    ) -> Poll<Option<Result<(Request<()>, OpaqueStreamRef), proto::Error>>> {
+    ) -> Poll<Option<Result<(Request<()>, OpaqueStreamRef<P>), proto::Error>>> {
         let mut me = self.inner.lock().unwrap();
         let me = &mut *me;
 
@@ -1612,7 +1668,7 @@ impl OpaqueStreamRef {
     }
 }
 
-impl fmt::Debug for OpaqueStreamRef {
+impl<P: Peer> fmt::Debug for OpaqueStreamRef<P> {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         use std::sync::TryLockError::*;
 
@@ -1636,7 +1692,7 @@ impl fmt::Debug for OpaqueStreamRef {
     }
 }
 
-impl Clone for OpaqueStreamRef {
+impl<P: Peer> Clone for OpaqueStreamRef<P> {
     fn clone(&self) -> Self {
         // Increment the ref count
         let mut inner = self.inner.lock().unwrap();
@@ -1650,14 +1706,14 @@ impl Clone for OpaqueStreamRef {
     }
 }
 
-impl Drop for OpaqueStreamRef {
+impl<P: Peer> Drop for OpaqueStreamRef<P> {
     fn drop(&mut self) {
         drop_stream_ref(&self.inner, self.key);
     }
 }
 
 // TODO: Move back in fn above
-fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
+fn drop_stream_ref<P: Peer>(inner: &Mutex<Inner<P>>, key: store::Key) {
     let mut me = match inner.lock() {
         Ok(inner) => inner,
         Err(_) => {
@@ -1712,19 +1768,21 @@ fn drop_stream_ref(inner: &Mutex<Inner>, key: store::Key) {
     });
 }
 
-fn maybe_cancel(stream: &mut store::Ptr, actions: &mut Actions, counts: &mut Counts) {
+fn maybe_cancel<P: Peer>(
+    stream: &mut store::Ptr,
+    actions: &mut Actions<P>,
+    counts: &mut Counts<P>,
+) {
     if stream.is_canceled_interest() {
         // Server is allowed to early respond without fully consuming the client input stream
         // But per the RFC, must send a RST_STREAM(NO_ERROR) in such cases. https://www.rfc-editor.org/rfc/rfc7540#section-8.1
         // Some other http2 implementation may interpret other error code as fatal if not respected (i.e: nginx https://trac.nginx.org/nginx/ticket/2376)
-        let reason = if counts.peer().is_server()
-            && stream.state.is_send_closed()
-            && stream.state.is_recv_streaming()
-        {
-            Reason::NO_ERROR
-        } else {
-            Reason::CANCEL
-        };
+        let reason =
+            if P::IS_SERVER && stream.state.is_send_closed() && stream.state.is_recv_streaming() {
+                Reason::NO_ERROR
+            } else {
+                Reason::CANCEL
+            };
 
         actions
             .send
@@ -1749,13 +1807,16 @@ impl<B> SendBuffer<B> {
 
 // ===== impl Actions =====
 
-impl Actions {
+impl<P> Actions<P>
+where
+    P: Peer,
+{
     fn send_reset<B>(
         &mut self,
         stream: store::Ptr,
         reason: Reason,
         initiator: Initiator,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         send_buffer: &mut Buffer<Frame<B>>,
     ) -> Result<(), crate::proto::error::GoAway> {
         counts.transition(stream, |counts, stream| {
@@ -1794,7 +1855,7 @@ impl Actions {
         &mut self,
         send_buffer: &SendBuffer<B>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         res: Result<(), Error>,
     ) -> Result<(), Error> {
         if matches!(res, Err(Error::Reset(..))) {
@@ -1809,7 +1870,7 @@ impl Actions {
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
         stream: &mut store::Ptr,
-        counts: &mut Counts,
+        counts: &mut Counts<P>,
         res: Result<(), Error>,
     ) -> Result<(), Error> {
         if let Err(Error::Reset(stream_id, reason, initiator)) = res {
@@ -1840,8 +1901,8 @@ impl Actions {
         }
     }
 
-    fn ensure_not_idle(&mut self, peer: peer::Dyn, id: StreamId) -> Result<(), Reason> {
-        if peer.is_local_init(id) {
+    fn ensure_not_idle(&mut self, id: StreamId) -> Result<(), Reason> {
+        if P::is_local_init(id) {
             self.send.ensure_not_idle(id)
         } else {
             self.recv.ensure_not_idle(id)
@@ -1865,18 +1926,23 @@ impl Actions {
     /// is more likely to be latency/memory constraints that caused this,
     /// and not a bad actor. So be less catastrophic, the spec allows
     /// us to send another RST_STREAM of STREAM_CLOSED.
-    fn may_have_forgotten_stream(&self, peer: peer::Dyn, id: StreamId) -> bool {
+    fn may_have_forgotten_stream(&self, id: StreamId) -> bool {
         if id.is_zero() {
             return false;
         }
-        if peer.is_local_init(id) {
+        if P::is_local_init(id) {
             self.send.may_have_created_stream(id)
         } else {
             self.recv.may_have_created_stream(id)
         }
     }
 
-    fn clear_queues(&mut self, clear_pending_accept: bool, store: &mut Store, counts: &mut Counts) {
+    fn clear_queues(
+        &mut self,
+        clear_pending_accept: bool,
+        store: &mut Store,
+        counts: &mut Counts<P>,
+    ) {
         self.recv.clear_queues(clear_pending_accept, store, counts);
         self.send.clear_queues(store, counts);
     }
