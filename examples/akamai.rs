@@ -3,7 +3,7 @@ use http::{Method, Request};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use tokio_rustls::rustls::{pki_types::ServerName, RootCertStore};
+use tokio_rustls::rustls::{crypto::aws_lc_rs, pki_types::ServerName, ClientConfig, RootCertStore};
 
 use std::error::Error;
 use std::net::ToSocketAddrs;
@@ -16,7 +16,8 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
 
     let tls_client_config = std::sync::Arc::new({
         let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut c = tokio_rustls::rustls::ClientConfig::builder()
+        let mut c = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(root_store)
             .with_no_client_auth();
         c.alpn_protocols.push(ALPN_H2.as_bytes().to_owned());
