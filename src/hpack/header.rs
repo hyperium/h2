@@ -9,12 +9,19 @@ use std::fmt;
 /// HTTP/2 Header
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum Header<T = HeaderName> {
-    Field { name: T, value: HeaderValue },
+    Field {
+        name: T,
+        value: HeaderValue,
+    },
     // TODO: Change these types to `http::uri` types.
     Authority(BytesStr),
+    /// An authority pseudo-header that must be emitted as never-indexed.
+    SensitiveAuthority(BytesStr),
     Method(Method),
     Scheme(BytesStr),
     Path(BytesStr),
+    /// A path pseudo-header that must be emitted as never-indexed.
+    SensitivePath(BytesStr),
     Protocol(Protocol),
     Status(StatusCode),
 }
@@ -51,9 +58,11 @@ impl Header<Option<HeaderName>> {
             } => Field { name: n, value },
             Field { name: None, value } => return Err(value),
             Authority(v) => Authority(v),
+            SensitiveAuthority(v) => SensitiveAuthority(v),
             Method(v) => Method(v),
             Scheme(v) => Scheme(v),
             Path(v) => Path(v),
+            SensitivePath(v) => SensitivePath(v),
             Protocol(v) => Protocol(v),
             Status(v) => Status(v),
         })
@@ -61,7 +70,7 @@ impl Header<Option<HeaderName>> {
 }
 
 impl Header {
-    pub fn new(name: Bytes, value: Bytes) -> Result<Header, DecoderError> {
+    pub fn new(name: Bytes, value: Bytes, sensitive: bool) -> Result<Header, DecoderError> {
         if name.is_empty() {
             return Err(DecoderError::NeedMore(NeedMore::UnexpectedEndOfStream));
         }
@@ -69,7 +78,11 @@ impl Header {
             match &name[1..] {
                 b"authority" => {
                     let value = BytesStr::try_from(value)?;
-                    Ok(Header::Authority(value))
+                    Ok(if sensitive {
+                        Header::SensitiveAuthority(value)
+                    } else {
+                        Header::Authority(value)
+                    })
                 }
                 b"method" => {
                     let method = Method::from_bytes(&value)?;
@@ -81,7 +94,11 @@ impl Header {
                 }
                 b"path" => {
                     let value = BytesStr::try_from(value)?;
-                    Ok(Header::Path(value))
+                    Ok(if sensitive {
+                        Header::SensitivePath(value)
+                    } else {
+                        Header::Path(value)
+                    })
                 }
                 b"protocol" => {
                     let value = Protocol::try_from(value)?;
@@ -97,6 +114,8 @@ impl Header {
             // HTTP/2 requires lower case header names
             let name = HeaderName::from_lowercase(&name)?;
             let value = HeaderValue::from_bytes(&value)?;
+            let mut value = value;
+            value.set_sensitive(sensitive);
 
             Ok(Header::Field { name, value })
         }
@@ -108,10 +127,10 @@ impl Header {
                 ref name,
                 ref value,
             } => len(name, value),
-            Header::Authority(ref v) => 32 + 10 + v.len(),
+            Header::Authority(ref v) | Header::SensitiveAuthority(ref v) => 32 + 10 + v.len(),
             Header::Method(ref v) => 32 + 7 + v.as_ref().len(),
             Header::Scheme(ref v) => 32 + 7 + v.len(),
-            Header::Path(ref v) => 32 + 5 + v.len(),
+            Header::Path(ref v) | Header::SensitivePath(ref v) => 32 + 5 + v.len(),
             Header::Protocol(ref v) => 32 + 9 + v.as_str().len(),
             Header::Status(_) => 32 + 7 + 3,
         }
@@ -121,10 +140,10 @@ impl Header {
     pub fn name(&self) -> Name<'_> {
         match *self {
             Header::Field { ref name, .. } => Name::Field(name),
-            Header::Authority(..) => Name::Authority,
+            Header::Authority(..) | Header::SensitiveAuthority(..) => Name::Authority,
             Header::Method(..) => Name::Method,
             Header::Scheme(..) => Name::Scheme,
-            Header::Path(..) => Name::Path,
+            Header::Path(..) | Header::SensitivePath(..) => Name::Path,
             Header::Protocol(..) => Name::Protocol,
             Header::Status(..) => Name::Status,
         }
@@ -133,10 +152,10 @@ impl Header {
     pub fn value_slice(&self) -> &[u8] {
         match *self {
             Header::Field { ref value, .. } => value.as_ref(),
-            Header::Authority(ref v) => v.as_ref(),
+            Header::Authority(ref v) | Header::SensitiveAuthority(ref v) => v.as_ref(),
             Header::Method(ref v) => v.as_ref().as_ref(),
             Header::Scheme(ref v) => v.as_ref(),
-            Header::Path(ref v) => v.as_ref(),
+            Header::Path(ref v) | Header::SensitivePath(ref v) => v.as_ref(),
             Header::Protocol(ref v) => v.as_ref(),
             Header::Status(ref v) => v.as_str().as_ref(),
         }
@@ -155,6 +174,10 @@ impl Header {
                 Header::Authority(ref b) => a == b,
                 _ => false,
             },
+            Header::SensitiveAuthority(ref a) => match *other {
+                Header::SensitiveAuthority(ref b) => a == b,
+                _ => false,
+            },
             Header::Method(ref a) => match *other {
                 Header::Method(ref b) => a == b,
                 _ => false,
@@ -165,6 +188,10 @@ impl Header {
             },
             Header::Path(ref a) => match *other {
                 Header::Path(ref b) => a == b,
+                _ => false,
+            },
+            Header::SensitivePath(ref a) => match *other {
+                Header::SensitivePath(ref b) => a == b,
                 _ => false,
             },
             Header::Protocol(ref a) => match *other {
@@ -181,7 +208,7 @@ impl Header {
     pub fn is_sensitive(&self) -> bool {
         match *self {
             Header::Field { ref value, .. } => value.is_sensitive(),
-            // TODO: Technically these other header values can be sensitive too.
+            Header::SensitiveAuthority(..) | Header::SensitivePath(..) => true,
             _ => false,
         }
     }
@@ -202,7 +229,7 @@ impl Header {
                     | header::COOKIE
                     | header::SET_COOKIE
             ),
-            Header::Path(..) => true,
+            Header::SensitiveAuthority(..) | Header::Path(..) | Header::SensitivePath(..) => true,
             _ => false,
         }
     }
@@ -217,9 +244,11 @@ impl From<Header> for Header<Option<HeaderName>> {
                 value,
             },
             Header::Authority(v) => Header::Authority(v),
+            Header::SensitiveAuthority(v) => Header::SensitiveAuthority(v),
             Header::Method(v) => Header::Method(v),
             Header::Scheme(v) => Header::Scheme(v),
             Header::Path(v) => Header::Path(v),
+            Header::SensitivePath(v) => Header::SensitivePath(v),
             Header::Protocol(v) => Header::Protocol(v),
             Header::Status(v) => Header::Status(v),
         }
@@ -227,16 +256,34 @@ impl From<Header> for Header<Option<HeaderName>> {
 }
 
 impl<'a> Name<'a> {
-    pub fn into_entry(self, value: Bytes) -> Result<Header, DecoderError> {
+    pub fn into_entry(self, value: Bytes, sensitive: bool) -> Result<Header, DecoderError> {
         match self {
             Name::Field(name) => Ok(Header::Field {
                 name: name.clone(),
-                value: HeaderValue::from_bytes(&value)?,
+                value: {
+                    let mut value = HeaderValue::from_bytes(&value)?;
+                    value.set_sensitive(sensitive);
+                    value
+                },
             }),
-            Name::Authority => Ok(Header::Authority(BytesStr::try_from(value)?)),
+            Name::Authority => Ok({
+                let value = BytesStr::try_from(value)?;
+                if sensitive {
+                    Header::SensitiveAuthority(value)
+                } else {
+                    Header::Authority(value)
+                }
+            }),
             Name::Method => Ok(Header::Method(Method::from_bytes(&value)?)),
             Name::Scheme => Ok(Header::Scheme(BytesStr::try_from(value)?)),
-            Name::Path => Ok(Header::Path(BytesStr::try_from(value)?)),
+            Name::Path => Ok({
+                let value = BytesStr::try_from(value)?;
+                if sensitive {
+                    Header::SensitivePath(value)
+                } else {
+                    Header::Path(value)
+                }
+            }),
             Name::Protocol => Ok(Header::Protocol(Protocol::try_from(value)?)),
             Name::Status => {
                 match StatusCode::from_bytes(&value) {

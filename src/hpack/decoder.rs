@@ -212,7 +212,7 @@ impl Decoder {
                 LiteralWithIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithIndexing");
                     can_resize = false;
-                    let entry = self.decode_literal(src, true)?;
+                    let entry = self.decode_literal(src, true, false)?;
 
                     // Insert the header into the table
                     self.table.insert(entry.clone());
@@ -225,7 +225,7 @@ impl Decoder {
                 LiteralWithoutIndexing => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralWithoutIndexing");
                     can_resize = false;
-                    let entry = self.decode_literal(src, false)?;
+                    let entry = self.decode_literal(src, false, false)?;
                     consume(src);
                     if f(entry).is_break() {
                         break;
@@ -234,10 +234,8 @@ impl Decoder {
                 LiteralNeverIndexed => {
                     tracing::trace!(rem = src.remaining(), kind = %"LiteralNeverIndexed");
                     can_resize = false;
-                    let entry = self.decode_literal(src, false)?;
+                    let entry = self.decode_literal(src, false, true)?;
                     consume(src);
-
-                    // TODO: Track that this should never be indexed
 
                     if f(entry).is_break() {
                         break;
@@ -286,6 +284,7 @@ impl Decoder {
         &mut self,
         buf: &mut Cursor<&mut BytesMut>,
         index: bool,
+        sensitive: bool,
     ) -> Result<Header, DecoderError> {
         let prefix = if index { 6 } else { 4 };
 
@@ -301,12 +300,12 @@ impl Decoder {
             // Read the name as a literal
             let name = name_marker.consume(buf);
             let value = value_marker.consume(buf);
-            Header::new(name, value)
+            Header::new(name, value, sensitive)
         } else {
             let e = self.table.get(table_idx)?;
             let value = self.decode_string(buf)?;
 
-            e.name().into_entry(value)
+            e.name().into_entry(value, sensitive)
         }
     }
 
@@ -838,6 +837,44 @@ pub fn get_static(idx: usize) -> Header {
 #[cfg(test)]
 mod test {
     use super::*;
+    use bytes::BufMut;
+
+    #[test]
+    fn test_decoder_decode_literal_with_sensitivity_all_cases() {
+        let cases: &[(u8, &[u8], &[u8], bool)] = &[
+            (0x40, b":authority", b"localhost", false),
+            (0x00, b":authority", b"localhost", false),
+            (0x10, b":authority", b"secure.local", true),
+            (0x40, b":path", b"/index.html", false),
+            (0x00, b":path", b"/index.html", false),
+            (0x10, b":path", b"/secret-doc", true),
+            (0x40, b"x-custom-header", b"standard-value", false),
+            (0x00, b"x-custom-header", b"standard-value", false),
+            (0x10, b"authorization", b"Bearer secret-token", true),
+        ];
+
+        for &(prefix, name, value, sensitive) in cases {
+            let mut raw = BytesMut::new();
+            raw.put_u8(prefix);
+            raw.put_u8(name.len() as u8);
+            raw.extend_from_slice(name);
+            raw.put_u8(value.len() as u8);
+            raw.extend_from_slice(value);
+
+            let mut decoder = Decoder::new(4096);
+            let mut decoded = None;
+            decoder
+                .decode(&mut Cursor::new(&mut raw), |header| {
+                    decoded = Some(header);
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+
+            let header = decoded.expect("expected decoded header");
+            assert_eq!(header.is_sensitive(), sensitive, "prefix {prefix:#x}");
+            assert_eq!(header.value_slice(), value, "prefix {prefix:#x}");
+        }
+    }
 
     #[test]
     fn test_peek_u8() {
