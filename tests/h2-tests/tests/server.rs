@@ -323,6 +323,49 @@ async fn push_request() {
 }
 
 #[tokio::test]
+async fn goaway_discards_queued_push_promise() {
+    let (io, mut client) = mock::new();
+
+    let send_request = async {
+        client.assert_server_handshake().await;
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+    };
+    let accept_request = async {
+        let mut srv = server::handshake(io).await.unwrap();
+        let (_, stream) = srv.next().await.unwrap().unwrap();
+        (srv, stream)
+    };
+    let ((), (mut srv, mut stream)) = join(send_request, accept_request).await;
+
+    let request = http::Request::builder()
+        .uri("https://example.com/style.css")
+        .body(())
+        .unwrap();
+    let _pushed = stream.push_request(request).unwrap();
+    // Deliver GOAWAY before polling the server again to flush the promise.
+    client.send_frame(frames::go_away(0)).await;
+    stream.send_response(http::Response::new(()), true).unwrap();
+
+    let receive_response = async {
+        client
+            .recv_frame(frames::headers(1).response(200).eos())
+            .await;
+        client.recv_frame(frames::go_away(1)).await;
+        client.recv_eof().await;
+    };
+    let close_server = async move {
+        assert!(srv.next().await.is_none());
+    };
+    join(receive_response, close_server).await;
+}
+
+#[tokio::test]
 async fn push_request_disabled() {
     h2_support::trace_init!();
     let (io, mut client) = mock::new();
