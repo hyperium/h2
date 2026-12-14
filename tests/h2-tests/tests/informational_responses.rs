@@ -385,6 +385,78 @@ async fn client_poll_informational_responses() {
 }
 
 #[tokio::test]
+async fn client_resets_stream_when_informational_buffer_is_full() {
+    assert_informational_overflow(17, 0, client::Builder::new()).await;
+}
+
+#[tokio::test]
+async fn client_resets_stream_when_informational_byte_budget_is_exceeded() {
+    assert_informational_overflow(3, 400 * 1024, client::Builder::new()).await;
+}
+
+#[tokio::test]
+async fn client_uses_lower_header_list_size_for_informational_byte_budget() {
+    let mut builder = client::Builder::new();
+    builder.max_header_list_size(4 * 1024);
+    assert_informational_overflow(3, 1500, builder).await;
+}
+
+async fn assert_informational_overflow(
+    response_count: usize,
+    value_size: usize,
+    builder: client::Builder,
+) {
+    let (io, mut srv) = mock::new();
+    let (reset_sent, reset_received) = tokio::sync::oneshot::channel();
+
+    let srv = async move {
+        srv.assert_client_handshake().await;
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+
+        for _ in 0..response_count {
+            let mut headers = frames::headers(1).response(StatusCode::EARLY_HINTS);
+            if value_size > 0 {
+                headers = headers.field("x-hint", "a".repeat(value_size));
+            }
+            srv.send_frame(headers).await;
+        }
+
+        srv.recv_frame(frames::reset(1).reason(h2::Reason::ENHANCE_YOUR_CALM))
+            .await;
+        reset_sent.send(()).unwrap();
+    };
+
+    let client = async move {
+        let (client, connection) = builder.handshake::<_, bytes::Bytes>(io).await.unwrap();
+        let request = Request::get("https://example.com/").body(()).unwrap();
+        let (response, _) = client
+            .ready()
+            .await
+            .unwrap()
+            .send_request(request, true)
+            .unwrap();
+
+        join(connection, async move {
+            reset_received.await.unwrap();
+            assert_eq!(
+                response.await.unwrap_err().reason(),
+                Some(h2::Reason::ENHANCE_YOUR_CALM)
+            );
+        })
+        .await
+        .0
+        .unwrap();
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
 async fn informational_responses_with_body_streaming() {
     h2_support::trace_init!();
     let (io, mut client) = mock::new();

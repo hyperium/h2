@@ -1530,6 +1530,12 @@ impl ResponseFuture {
 
     /// Polls for informational responses (1xx status codes).
     ///
+    /// Each stream can buffer up to 16 informational responses. The queued
+    /// responses share a decoded header budget of 1 MiB or the configured
+    /// [maximum header list size](Builder::max_header_list_size), whichever is
+    /// smaller. If either limit would be exceeded, the stream is reset with
+    /// `ENHANCE_YOUR_CALM`.
+    ///
     /// This method should be called before polling the main response future
     /// to check for any informational responses that have been received.
     ///

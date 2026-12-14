@@ -10,6 +10,9 @@ use std::io;
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
+const MAX_PENDING_INFORMATIONAL: u8 = 16;
+const MAX_PENDING_INFORMATIONAL_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug)]
 pub(super) struct Recv {
     /// Initial window size of remote initiated streams
@@ -51,6 +54,9 @@ pub(super) struct Recv {
     /// Holds frames that are waiting to be read
     buffer: Buffer<Event>,
 
+    /// Per-stream decoded header-list budget for queued informational responses.
+    max_pending_informational_bytes: usize,
+
     /// If push promises are allowed to be received.
     is_push_enabled: bool,
 
@@ -63,7 +69,10 @@ pub(super) enum Event {
     Headers(peer::PollMessage),
     Data(DataEvent),
     Trailers(HeaderMap),
-    InformationalHeaders(peer::PollMessage),
+    InformationalHeaders {
+        message: peer::PollMessage,
+        decoded_header_bytes: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -114,6 +123,11 @@ impl Recv {
             pending_reset_expired: store::Queue::new(),
             reset_duration: config.local_reset_duration,
             buffer: Buffer::new(),
+            max_pending_informational_bytes: config
+                .max_header_list_size
+                .map_or(MAX_PENDING_INFORMATIONAL_BYTES, |max| {
+                    (max as usize).min(MAX_PENDING_INFORMATIONAL_BYTES)
+                }),
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
         }
@@ -245,6 +259,7 @@ impl Recv {
         }
 
         let stream_id = frame.stream_id();
+        let decoded_header_bytes = frame.decoded_size();
         let (pseudo, fields) = frame.into_parts();
 
         if pseudo.protocol.is_some()
@@ -279,8 +294,13 @@ impl Recv {
                 self.pending_accept.push(stream);
             }
         } else {
-            // This is an informational response (1xx status code)
-            // Convert to response and store it for polling
+            if stream.pending_informational >= MAX_PENDING_INFORMATIONAL
+                || decoded_header_bytes
+                    > self.max_pending_informational_bytes - stream.pending_informational_bytes
+            {
+                return Err(Error::library_reset(stream_id, Reason::ENHANCE_YOUR_CALM).into());
+            }
+
             let message = counts
                 .peer()
                 .convert_poll_message(pseudo, fields, stream_id)?;
@@ -289,9 +309,15 @@ impl Recv {
 
             // Push the informational response onto the stream's recv buffer
             // with a special event type so it can be polled separately
-            stream
-                .pending_recv
-                .push_back(&mut self.buffer, Event::InformationalHeaders(message));
+            stream.pending_recv.push_back(
+                &mut self.buffer,
+                Event::InformationalHeaders {
+                    message,
+                    decoded_header_bytes,
+                },
+            );
+            stream.pending_informational += 1;
+            stream.pending_informational_bytes += decoded_header_bytes;
             stream.notify_recv();
         }
 
@@ -357,7 +383,12 @@ impl Recv {
         loop {
             match stream.pending_recv.pop_front(&mut self.buffer) {
                 Some(Event::Headers(Client(response))) => return Poll::Ready(Ok(response)),
-                Some(Event::InformationalHeaders(_)) => {
+                Some(Event::InformationalHeaders {
+                    decoded_header_bytes,
+                    ..
+                }) => {
+                    stream.pending_informational -= 1;
+                    stream.pending_informational_bytes -= decoded_header_bytes;
                     tracing::trace!("Skipping informational response in poll_response - should be consumed via poll_informational; stream_id={:?}", stream.id);
                     continue;
                 }
@@ -397,8 +428,12 @@ impl Recv {
                         .push_front(&mut self.buffer, Event::Headers(Client(response)));
                     return Poll::Ready(None);
                 }
-                Event::InformationalHeaders(Client(response)) => {
-                    // Found an informational response, return it
+                Event::InformationalHeaders {
+                    message: Client(response),
+                    decoded_header_bytes,
+                } => {
+                    stream.pending_informational -= 1;
+                    stream.pending_informational_bytes -= decoded_header_bytes;
                     return Poll::Ready(Some(Ok(response)));
                 }
                 other => {
@@ -1002,6 +1037,8 @@ impl Recv {
                     .min(stream.in_flight_recv_data);
             }
         }
+        stream.pending_informational = 0;
+        stream.pending_informational_bytes = 0;
         // Release flow control capacity. Cases:
         // * User read data but hasn't released: buf=0, in_flight>0 -> release 0
         // * User released without reading: buf>0, in_flight=0 -> release 0
@@ -1317,6 +1354,7 @@ mod tests {
         const FRAME_COUNT: usize = (u32::MAX as usize / FRAME_LEN) + 1;
 
         let config = Config {
+            max_header_list_size: None,
             initial_max_send_streams: 0,
             local_max_buffer_size: 0,
             local_next_stream_id: 2.into(),
