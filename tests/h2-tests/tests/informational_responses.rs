@@ -5,6 +5,109 @@ use h2_support::prelude::*;
 use http::{Response, StatusCode};
 
 #[tokio::test]
+async fn informational_after_final_headers_is_rejected() {
+    h2_support::trace_init!();
+    for end_stream in [false, true] {
+        let (io, mut client) = mock::new();
+        let client = async move {
+            client.assert_server_handshake().await;
+            client
+                .send_frame(
+                    frames::headers(1)
+                        .request("GET", "https://example.com/")
+                        .eos(),
+                )
+                .await;
+            let headers = frames::headers(1).response(StatusCode::OK);
+            client
+                .recv_frame(if end_stream { headers.eos() } else { headers })
+                .await;
+            if !end_stream {
+                client.recv_frame(frames::data(1, &b"done"[..]).eos()).await;
+            }
+        };
+        let srv = async move {
+            let mut srv = server::handshake(io).await.unwrap();
+            let (_req, mut stream) = srv.next().await.unwrap().unwrap();
+            let mut body = stream.send_response(Response::new(()), end_stream).unwrap();
+            let interim = Response::builder().status(103).body(()).unwrap();
+            assert!(stream.send_informational(interim).is_err());
+            if !end_stream {
+                body.send_data(Bytes::from_static(b"done"), true).unwrap();
+            }
+            assert!(srv.next().await.is_none());
+        };
+        tokio::time::timeout(Duration::from_secs(3), join(client, srv))
+            .await
+            .expect("final response exchange must complete");
+    }
+}
+
+#[tokio::test]
+async fn informational_after_local_reset_is_rejected() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+    let client = async move {
+        client.assert_server_handshake().await;
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        client.recv_frame(frames::reset(1).cancel()).await;
+    };
+    let srv = async move {
+        let mut srv = server::handshake(io).await.unwrap();
+        let (_req, mut stream) = srv.next().await.unwrap().unwrap();
+        stream.send_reset(Reason::CANCEL);
+        let interim = Response::builder().status(103).body(()).unwrap();
+        assert!(stream.send_informational(interim).is_err());
+        assert!(srv.next().await.is_none());
+    };
+    tokio::time::timeout(Duration::from_secs(3), join(client, srv))
+        .await
+        .expect("local reset exchange must complete");
+}
+
+#[tokio::test]
+async fn informational_after_peer_reset_is_rejected() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+    let (accepted, request_accepted) = tokio::sync::oneshot::channel();
+    let client = async move {
+        client.assert_server_handshake().await;
+        client
+            .send_frame(
+                frames::headers(1)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+        request_accepted.await.unwrap();
+        client.send_frame(frames::reset(1).cancel()).await;
+    };
+    let srv = async move {
+        let mut srv = server::handshake(io).await.unwrap();
+        let (_req, mut stream) = srv.next().await.unwrap().unwrap();
+        accepted.send(()).unwrap();
+        let connection = async move { assert!(srv.next().await.is_none()) };
+        let rejected = async move {
+            // Observe processing of the reset, rather than racing its delivery.
+            let reason = poll_fn(|cx| stream.poll_reset(cx)).await.unwrap();
+            assert_eq!(reason, Reason::CANCEL);
+            let interim = Response::builder().status(103).body(()).unwrap();
+            assert!(stream.send_informational(interim).is_err());
+        };
+        join(connection, rejected).await;
+    };
+    tokio::time::timeout(Duration::from_secs(3), join(client, srv))
+        .await
+        .expect("peer reset exchange must complete");
+}
+
+#[tokio::test]
 async fn send_100_continue() {
     h2_support::trace_init!();
     let (io, mut client) = mock::new();
