@@ -842,6 +842,14 @@ impl Prioritize {
                         }
                     };
                     pushed.is_pending_push = false;
+                    if pushed.is_closed() {
+                        counts.transition_after(pushed);
+                        if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+                            self.pending_send.push(&mut stream);
+                        }
+                        counts.transition_after(stream);
+                        continue;
+                    }
                     // Transition stream from pending_push to pending_open
                     // if possible
                     if !pushed.pending_send.is_empty() {
