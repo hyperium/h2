@@ -832,7 +832,12 @@ impl Inner {
 
         let peer = counts.peer();
         self.store.for_each(|stream| {
-            if stream.id > last_stream_id && peer.is_local_init(stream.id) {
+            // RFC 9113 §6.8: do not open streams after GOAWAY. A graceful
+            // shutdown uses last-stream-id 2^31-1, so the id check alone
+            // leaves locally queued HEADERS writable. Fail those unopened
+            // streams with the same error as streams the peer refused.
+            let not_yet_open = stream.is_pending_open;
+            if peer.is_local_init(stream.id) && (stream.id > last_stream_id || not_yet_open) {
                 counts.transition(stream, |counts, stream| {
                     actions.recv.handle_error(&err, &mut *stream);
                     actions.send.handle_error(send_buffer, stream, counts);
