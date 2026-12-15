@@ -183,3 +183,237 @@ async fn user_notifies_when_connection_closes() {
         "broken pipe",
     );
 }
+
+#[tokio::test]
+async fn queued_request_flushes_before_shutdown_ping_ack() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (sent_tx, sent_rx) = oneshot::channel();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+
+        // Buffer GOAWAY(2^31-1) + PING into the pipe before the client polls
+        // the connection again, while the client queues a request in its send
+        // buffer. Per RFC 9113 §6.8, the server will commit last_stream_id on
+        // the PING ACK, so any stream already queued before GOAWAY was
+        // processed must arrive before the PING ACK.
+        srv.send_frame(frames::go_away(StreamId::MAX)).await;
+        srv.send_frame(frames::ping(frame::Ping::SHUTDOWN)).await;
+        ready_tx.send(()).unwrap();
+        sent_rx.await.unwrap();
+
+        srv.recv_frame(
+            frames::headers(1)
+                .request("POST", "https://http2.akamai.com/")
+                .eos(),
+        )
+        .await;
+        srv.recv_frame(frames::ping(frame::Ping::SHUTDOWN).pong())
+            .await;
+        srv.send_frame(frames::go_away(1)).await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("client handshake");
+        conn.drive(util::yield_once()).await;
+
+        ready_rx.await.unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://http2.akamai.com/")
+            .body(())
+            .unwrap();
+        let (resp, _) = client.send_request(req, true).expect("send_request");
+        sent_tx.send(()).unwrap();
+
+        let resp = conn.drive(resp).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(client);
+        conn.await.expect("client");
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn queued_request_flushes_before_ping_ack_after_non_max_go_away() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (sent_tx, sent_rx) = oneshot::channel();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+
+        // A first GOAWAY that still admits stream 1, followed by a PING with
+        // an arbitrary payload, before a lower final GOAWAY.
+        srv.send_frame(frames::go_away(3)).await;
+        srv.send_frame(frames::ping([1; 8])).await;
+        ready_tx.send(()).unwrap();
+        sent_rx.await.unwrap();
+
+        srv.recv_frame(
+            frames::headers(1)
+                .request("POST", "https://http2.akamai.com/")
+                .eos(),
+        )
+        .await;
+        srv.recv_frame(frames::ping([1; 8]).pong()).await;
+        srv.send_frame(frames::go_away(1)).await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("client handshake");
+        conn.drive(util::yield_once()).await;
+
+        ready_rx.await.unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://http2.akamai.com/")
+            .body(())
+            .unwrap();
+        let (resp, _) = client.send_request(req, true).expect("send_request");
+        sent_tx.send(()).unwrap();
+
+        let resp = conn.drive(resp).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(client);
+        conn.await.expect("client");
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn queued_request_data_flushes_before_shutdown_ping_ack() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (sent_tx, sent_rx) = oneshot::channel();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+
+        srv.send_frame(frames::go_away(StreamId::MAX)).await;
+        srv.send_frame(frames::ping(frame::Ping::SHUTDOWN)).await;
+        ready_tx.send(()).unwrap();
+        sent_rx.await.unwrap();
+
+        srv.recv_frame(frames::headers(1).request("POST", "https://http2.akamai.com/"))
+            .await;
+        srv.recv_frame(frames::data(1, "hello").eos()).await;
+        srv.recv_frame(frames::ping(frame::Ping::SHUTDOWN).pong())
+            .await;
+        srv.send_frame(frames::go_away(1)).await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("client handshake");
+        conn.drive(util::yield_once()).await;
+
+        ready_rx.await.unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://http2.akamai.com/")
+            .body(())
+            .unwrap();
+        let (resp, mut stream) = client.send_request(req, false).expect("send_request");
+        stream.send_data("hello".into(), true).expect("send_data");
+        sent_tx.send(()).unwrap();
+
+        let resp = conn.drive(resp).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(client);
+        conn.await.expect("client");
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn keepalive_ping_ack_precedes_queued_data_after_shutdown_ping_ack() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (sent_tx, sent_rx) = oneshot::channel();
+    let (acked_tx, acked_rx) = oneshot::channel();
+    let (keepalive_tx, keepalive_rx) = oneshot::channel();
+    let (data_tx, data_rx) = oneshot::channel();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+
+        srv.send_frame(frames::go_away(StreamId::MAX)).await;
+        srv.send_frame(frames::ping(frame::Ping::SHUTDOWN)).await;
+        ready_tx.send(()).unwrap();
+        sent_rx.await.unwrap();
+
+        srv.recv_frame(frames::headers(1).request("POST", "https://http2.akamai.com/"))
+            .await;
+        srv.recv_frame(frames::ping(frame::Ping::SHUTDOWN).pong())
+            .await;
+        acked_tx.send(()).unwrap();
+
+        // Only the first PING ACK after the GOAWAY waits for queued stream
+        // frames. A later keepalive PING ACK goes ahead of queued DATA.
+        srv.send_frame(frames::ping([1; 8])).await;
+        keepalive_tx.send(()).unwrap();
+        data_rx.await.unwrap();
+
+        srv.recv_frame(frames::ping([1; 8]).pong()).await;
+        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16_384])).await;
+        srv.recv_frame(frames::data(1, vec![0; 16_384]).eos()).await;
+        srv.send_frame(frames::go_away(1)).await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("client handshake");
+        conn.drive(util::yield_once()).await;
+
+        ready_rx.await.unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://http2.akamai.com/")
+            .body(())
+            .unwrap();
+        let (resp, mut stream) = client.send_request(req, false).expect("send_request");
+        sent_tx.send(()).unwrap();
+        conn.drive(acked_rx).await.unwrap();
+
+        keepalive_rx.await.unwrap();
+        stream
+            .send_data(vec![0; 3 * 16_384].into(), true)
+            .expect("send_data");
+        data_tx.send(()).unwrap();
+
+        let resp = conn.drive(resp).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(client);
+        conn.await.expect("client");
+    };
+
+    join(srv, client).await;
+}
