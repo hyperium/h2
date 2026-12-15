@@ -1,16 +1,17 @@
 use super::Header;
 
-use fnv::FnvHasher;
+use foldhash::fast::RandomState;
 use http::header;
 use http::method::Method;
 
 use std::collections::VecDeque;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::{cmp, mem};
 
 /// HPACK encoder table
 #[derive(Debug)]
 pub struct Table {
+    hash_builder: RandomState,
     mask: usize,
     indices: Vec<Option<Pos>>,
     slots: VecDeque<Slot>,
@@ -75,6 +76,7 @@ impl Table {
     pub fn new(max_size: usize, capacity: usize) -> Table {
         if capacity == 0 {
             Table {
+                hash_builder: RandomState::default(),
                 mask: 0,
                 indices: vec![],
                 slots: VecDeque::new(),
@@ -86,6 +88,7 @@ impl Table {
             let capacity = cmp::max(to_raw_capacity(capacity).next_power_of_two(), 8);
 
             Table {
+                hash_builder: RandomState::default(),
                 mask: capacity.wrapping_sub(1),
                 indices: vec![None; capacity],
                 slots: VecDeque::with_capacity(usable_capacity(capacity)),
@@ -172,7 +175,7 @@ impl Table {
             return Index::new(statik, header);
         }
 
-        let hash = hash_header(&header);
+        let hash = hash_header(&header, &self.hash_builder);
 
         let desired_pos = desired_pos(self.mask, hash);
         let mut probe = desired_pos;
@@ -676,10 +679,10 @@ fn probe_distance(mask: usize, hash: HashValue, current: usize) -> usize {
     current.wrapping_sub(desired_pos(mask, hash)) & mask
 }
 
-fn hash_header(header: &Header) -> HashValue {
+fn hash_header(header: &Header, builder: &RandomState) -> HashValue {
     const MASK: u64 = (MAX_SIZE as u64) - 1;
 
-    let mut h = FnvHasher::default();
+    let mut h = builder.build_hasher();
     header.name().hash(&mut h);
     HashValue((h.finish() & MASK) as usize)
 }
