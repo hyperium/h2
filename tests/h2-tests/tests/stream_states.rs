@@ -118,7 +118,7 @@ async fn recv_ignores_empty_data_without_end_stream() {
         )
         .await;
         srv.send_frame(frames::headers(1).response(200)).await;
-        for _ in 0..49 {
+        for _ in 0..51 {
             srv.send_frame(frames::data(1, "")).await;
         }
         for _ in 0..50 {
@@ -147,6 +147,53 @@ async fn recv_ignores_empty_data_without_end_stream() {
 }
 
 #[tokio::test]
+async fn allow_nonconsecutive_empty_frames_from_gcp() {
+    h2_support::trace_init!();
+
+    const CYCLES: usize = 192;
+    const BODY_CHUNK: [u8; 300] = [b'x'; 300];
+
+    let (io, mut srv) = mock::new();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://http2.akamai.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        for _ in 0..CYCLES {
+            srv.send_frame(frames::data(1, BODY_CHUNK)).await;
+            srv.send_frame(frames::data(1, [1, 0]).padded()).await;
+        }
+        srv.send_frame(frames::data(1, "done").eos()).await;
+    };
+
+    let h2 = async move {
+        let (mut client, mut h2) = client::handshake(io).await.unwrap();
+        let request = Request::builder()
+            .uri("https://http2.akamai.com/")
+            .body(())
+            .unwrap();
+
+        let response = client.send_request(request, true).unwrap().0;
+        let response = h2.run(response).await.unwrap();
+        let chunks: Vec<_> = h2.run(response.into_body().try_collect()).await.unwrap();
+
+        let mut expected = BODY_CHUNK.repeat(CYCLES);
+        expected.extend_from_slice(b"done");
+        assert_eq!(chunks.concat(), expected);
+        drop(client);
+        h2.await.unwrap();
+    };
+
+    join(mock, h2).await;
+}
+
+#[tokio::test]
 async fn too_many_empty_data_frames_sends_goaway() {
     h2_support::trace_init!();
 
@@ -163,7 +210,7 @@ async fn too_many_empty_data_frames_sends_goaway() {
         .await;
         srv.send_frame(frames::headers(1).response(200)).await;
 
-        for _ in 0..101 {
+        for _ in 0..102 {
             srv.send_frame(frames::data(1, "")).await;
         }
 
@@ -205,9 +252,7 @@ async fn too_many_padded_empty_data_frames_sends_goaway() {
         .await;
         srv.send_frame(frames::headers(1).response(200)).await;
 
-        // One byte describing the padding length followed by one byte of
-        // padding leaves an empty application payload after decoding.
-        for _ in 0..101 {
+        for _ in 0..102 {
             srv.send_frame(frames::data(1, [1, 0]).padded()).await;
         }
 
@@ -227,71 +272,6 @@ async fn too_many_padded_empty_data_frames_sends_goaway() {
         let _body = response.into_body();
         let err = h2.await.unwrap_err();
         assert_eq!(err.reason(), Some(Reason::ENHANCE_YOUR_CALM));
-    };
-
-    join(mock, h2).await;
-}
-
-#[tokio::test]
-async fn padded_empty_data_frames_between_large_data_frames_do_not_exhaust_budget() {
-    h2_support::trace_init!();
-
-    // More streams than the burst of empty DATA frames allowed, with one empty
-    // frame per stream.
-    const NUM_STREAMS: u32 = 150;
-    const BODY_LEN: usize = 1024;
-    // Large enough that the capacity released automatically never reaches the
-    // WINDOW_UPDATE threshold, so the client sends no further WINDOW_UPDATE
-    // frames.
-    const CONNECTION_WINDOW: u32 = 1 << 20;
-
-    let (io, mut srv) = mock::new();
-
-    let mock = async move {
-        let settings = srv.assert_client_handshake().await;
-        assert_default_settings!(settings);
-        srv.recv_frame(frames::window_update(0, CONNECTION_WINDOW - 65_535))
-            .await;
-
-        for i in 0..NUM_STREAMS {
-            let stream_id = 1 + i * 2;
-            srv.recv_frame(
-                frames::headers(stream_id)
-                    .request("GET", "https://http2.akamai.com/")
-                    .eos(),
-            )
-            .await;
-            srv.send_frame(frames::headers(stream_id).response(200))
-                .await;
-            srv.send_frame(frames::data(stream_id, vec![0; BODY_LEN]))
-                .await;
-            // A zero padding length byte with no payload, as some servers
-            // emit between the DATA frames of a body.
-            srv.send_frame(frames::data(stream_id, [0]).padded()).await;
-            srv.send_frame(frames::data(stream_id, "").eos()).await;
-        }
-    };
-
-    let h2 = async move {
-        let (mut client, mut h2) = client::Builder::new()
-            .initial_connection_window_size(CONNECTION_WINDOW)
-            .handshake::<_, Bytes>(io)
-            .await
-            .unwrap();
-
-        for _ in 0..NUM_STREAMS {
-            let request = Request::builder()
-                .uri("https://http2.akamai.com/")
-                .body(())
-                .unwrap();
-            let response = client.send_request(request, true).unwrap().0;
-            let response = h2.drive(response).await.unwrap();
-            let body = h2.drive(util::concat(response.into_body())).await;
-            assert_eq!(body.unwrap().len(), BODY_LEN);
-        }
-
-        drop(client);
-        h2.await.unwrap();
     };
 
     join(mock, h2).await;
@@ -1124,15 +1104,12 @@ async fn rst_stream_max() {
         srv.send_frame(frames::data(3, vec![0; 16])).await;
         srv.recv_frame(frames::reset(1).cancel()).await;
         srv.recv_frame(frames::reset(3).cancel()).await;
-        // sending frame after canceled!
-        // olders streams trump newer streams
-        // 1 is still being ignored
-        srv.send_frame(frames::data(1, vec![0; 16]).eos()).await;
-        // ping pong to be sure of no goaway
-        srv.ping_pong([1; 8]).await;
-        // 3 has been evicted, will get a reset
+        // The most recently reset stream still has its grace period.
         srv.send_frame(frames::data(3, vec![0; 16]).eos()).await;
-        srv.recv_frame(frames::reset(3).stream_closed()).await;
+        srv.ping_pong([1; 8]).await;
+        // The oldest reset stream has lost its grace period.
+        srv.send_frame(frames::data(1, vec![0; 16]).eos()).await;
+        srv.recv_frame(frames::reset(1).stream_closed()).await;
     };
 
     let client = async move {
@@ -1284,6 +1261,86 @@ async fn assert_recv_end_stream_survives_reset(reset_reason: Reason) {
             .await
             .unwrap();
         assert_eq!(reason, reset_reason);
+
+        let response = response.await.unwrap();
+        assert!(response.body().is_end_stream());
+
+        let mut body = response.into_body();
+        assert!(body.data().await.is_none());
+        assert!(body.trailers().await.unwrap().is_none());
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn recv_end_stream_survives_go_away() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        // last_stream_id 0 makes the GOAWAY close stream 1.
+        srv.send_frame(frames::go_away(0).reason(Reason::INTERNAL_ERROR))
+            .await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/")
+            .body(())
+            .unwrap();
+        let (response, mut send_stream) = client.send_request(request, false).unwrap();
+
+        // Process the GOAWAY before polling the response future.
+        let reason = conn
+            .drive(poll_fn(move |cx| send_stream.poll_reset(cx)))
+            .await
+            .unwrap();
+        assert_eq!(reason, Reason::INTERNAL_ERROR);
+
+        let response = response.await.unwrap();
+        assert!(response.body().is_end_stream());
+
+        let mut body = response.into_body();
+        assert!(body.data().await.is_none());
+        assert!(body.trailers().await.unwrap().is_none());
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn recv_end_stream_survives_eof() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        // Dropping the mock closes the connection.
+    };
+
+    let client = async move {
+        let (mut client, conn) = client::handshake(io).await.expect("handshake");
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("https://example.com/")
+            .body(())
+            .unwrap();
+        let (response, _send_stream) = client.send_request(request, false).unwrap();
+
+        // Run the connection until it sees EOF.
+        conn.await.unwrap();
 
         let response = response.await.unwrap();
         assert!(response.body().is_end_stream());

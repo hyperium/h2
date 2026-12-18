@@ -83,11 +83,9 @@ pub(super) struct Counts {
     /// Whether the DATA frame budget follows the target connection window.
     data_frame_budget_is_auto: bool,
 
-    /// connection-level budget for empty, non-final DATA frames.
-    ///
-    /// Closes the connections upon a burst of empty, non-final DATA frames.
-    /// Replenishes the budget when non-empty DATA frames are received.
-    empty_data_frame_budget: Budget,
+    /// Number of empty, non-final DATA frames received over the lifetime of
+    /// the connection.
+    num_recv_empty_data_frames: usize,
 }
 
 impl Counts {
@@ -107,9 +105,7 @@ impl Counts {
             num_local_error_reset_streams: 0,
             data_frame_budget: Budget::new(config.data_frame_budget.resolve(None)),
             data_frame_budget_is_auto: config.data_frame_budget.is_auto(),
-            empty_data_frame_budget: Budget::new(
-                MAX_RECV_EMPTY_DATA_FRAMES * DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD,
-            ),
+            num_recv_empty_data_frames: 0,
         }
     }
 
@@ -123,15 +119,20 @@ impl Counts {
     /// Records the framing overhead of a DATA frame.
     pub fn record_data_frame(&mut self, payload_len: usize) -> Result<(), BudgetExhausted> {
         if payload_len == 0 {
-            self.empty_data_frame_budget
-                .consume(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD)
+            self.num_recv_empty_data_frames = self
+                .num_recv_empty_data_frames
+                .checked_add(1)
+                .ok_or(BudgetExhausted)?;
+            if self.num_recv_empty_data_frames > MAX_RECV_EMPTY_DATA_FRAMES {
+                return Err(BudgetExhausted);
+            }
+            Ok(())
         } else if payload_len < DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD {
             self.data_frame_budget
                 .consume(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD - payload_len)
         } else {
-            let surplus = payload_len - DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD;
-            self.data_frame_budget.replenish(surplus);
-            self.empty_data_frame_budget.replenish(surplus);
+            self.data_frame_budget
+                .replenish(payload_len - DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD);
             Ok(())
         }
     }
@@ -281,19 +282,16 @@ impl Counts {
     where
         F: FnOnce(&mut Self, &mut store::Ptr) -> U,
     {
-        // TODO: Does this need to be computed before performing the action?
-        let is_pending_reset = stream.is_pending_reset_expiration();
-
         // Run the action
         let ret = f(self, &mut stream);
 
-        self.transition_after(stream, is_pending_reset);
+        self.transition_after(stream);
 
         ret
     }
 
     // TODO: move this to macro?
-    pub fn transition_after(&mut self, mut stream: store::Ptr, is_reset_counted: bool) {
+    pub fn transition_after(&mut self, mut stream: store::Ptr) {
         tracing::trace!(
             "transition_after; stream={:?}; state={:?}; is_closed={:?}; \
              pending_send_empty={:?}; buffered_send_data={}; \
@@ -310,9 +308,6 @@ impl Counts {
         if stream.is_closed() {
             if !stream.is_pending_reset_expiration() {
                 stream.unlink();
-                if is_reset_counted {
-                    self.dec_num_reset_streams();
-                }
             }
 
             if !stream.state.is_scheduled_reset() && stream.is_counted {
@@ -354,7 +349,7 @@ impl Counts {
         }
     }
 
-    fn dec_num_reset_streams(&mut self) {
+    pub fn dec_num_reset_streams(&mut self) {
         assert!(self.num_local_reset_streams > 0);
         self.num_local_reset_streams -= 1;
     }
@@ -441,10 +436,6 @@ mod tests {
         );
         auto.set_target_connection_window_size(1024 * 1024);
         assert_eq!(auto.data_frame_budget.max, 512 * 1024);
-        assert_eq!(
-            auto.empty_data_frame_budget.max,
-            MAX_RECV_EMPTY_DATA_FRAMES * DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD
-        );
         for _ in 0..1_000 {
             auto.record_data_frame(171).unwrap();
         }
@@ -497,33 +488,13 @@ mod tests {
     }
 
     #[test]
-    fn large_data_frames_replenish_empty_data_frame_budget() {
-        let mut counts = counts();
-
-        // Each frame earns back twice what one empty frame costs, so an
-        // uncapped refill would build up extra allowance.
-        for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES * 10 {
-            counts.record_data_frame(0).unwrap();
-            counts
-                .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 3)
-                .unwrap();
-        }
-
-        // Replenishment does not accumulate beyond the initial allowance.
-        for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
-            counts.record_data_frame(0).unwrap();
-        }
-        assert!(counts.record_data_frame(0).is_err());
-    }
-
-    #[test]
-    fn small_data_frames_do_not_replenish_empty_data_frame_budget() {
+    fn large_data_frames_do_not_replenish_empty_data_frame_limit() {
         let mut counts = counts();
 
         for _ in 0..MAX_RECV_EMPTY_DATA_FRAMES {
             counts.record_data_frame(0).unwrap();
             counts
-                .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD - 1)
+                .record_data_frame(DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD * 2)
                 .unwrap();
         }
         assert!(counts.record_data_frame(0).is_err());
