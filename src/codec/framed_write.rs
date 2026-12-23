@@ -109,8 +109,6 @@ where
     /// to be flushed to `T`.
     pub fn poll_ready(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         if !self.encoder.has_capacity() {
-            // Write out the buffer; the transport is flushed when the connection has
-            // nothing more to send.
             ready!(self.write_out(cx))?;
 
             if !self.encoder.has_capacity() {
@@ -149,7 +147,6 @@ where
         Poll::Ready(Ok(()))
     }
 
-    /// Write buffered data to the transport, without flushing it.
     fn write_out(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
         loop {
             while !self.encoder.is_empty() {
