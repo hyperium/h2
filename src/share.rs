@@ -160,6 +160,8 @@ pub struct RecvStream {
 /// There is also a connection level window as well as the stream level window.
 /// Received data counts against the connection level window as well and calls
 /// to [`release_capacity`] will also increment the connection level window.
+/// To increment the two at different times, use
+/// [`release_capacity_to_connection`] and [`release_capacity_to_stream`].
 ///
 /// # Sending `WINDOW_UPDATE` frames
 ///
@@ -191,6 +193,8 @@ pub struct RecvStream {
 ///
 /// [flow control]: ../index.html#flow-control
 /// [`release_capacity`]: struct.FlowControl.html#method.release_capacity
+/// [`release_capacity_to_connection`]: FlowControl::release_capacity_to_connection
+/// [`release_capacity_to_stream`]: FlowControl::release_capacity_to_stream
 #[derive(Clone, Debug)]
 pub struct FlowControl {
     inner: proto::OpaqueStreamRef,
@@ -535,6 +539,47 @@ impl FlowControl {
         }
         self.inner
             .release_capacity(sz as proto::WindowSize)
+            .map_err(Into::into)
+    }
+
+    /// Release window capacity to the connection, but not to this stream.
+    ///
+    /// Use this to pause one stream while the others on the connection keep
+    /// going. The peer can send up to the rest of this stream's window, and
+    /// then has to wait for [`release_capacity_to_stream`].
+    ///
+    /// The released bytes no longer count in [`used_capacity`].
+    ///
+    /// # Errors
+    ///
+    /// This function errors if `sz` is larger than [`used_capacity`].
+    ///
+    /// [`release_capacity_to_stream`]: Self::release_capacity_to_stream
+    /// [`used_capacity`]: Self::used_capacity
+    pub fn release_capacity_to_connection(&mut self, sz: usize) -> Result<(), crate::Error> {
+        if sz > proto::MAX_WINDOW_SIZE as usize {
+            return Err(UserError::ReleaseCapacityTooBig.into());
+        }
+        self.inner
+            .release_capacity_to_connection(sz as proto::WindowSize)
+            .map_err(Into::into)
+    }
+
+    /// Release window capacity to this stream that
+    /// [`release_capacity_to_connection`] held back.
+    ///
+    /// # Errors
+    ///
+    /// This function errors if `sz` is larger than the capacity that is still
+    /// held back.
+    ///
+    /// [`release_capacity_to_connection`]: Self::release_capacity_to_connection
+    pub fn release_capacity_to_stream(&mut self, sz: usize) -> Result<(), crate::Error> {
+        if sz > proto::MAX_WINDOW_SIZE as usize {
+            return Err(UserError::ReleaseCapacityTooBig.into());
+        }
+        self.inner
+            .release_capacity_to_stream(sz as proto::WindowSize)
             .map_err(Into::into)
     }
 }

@@ -85,6 +85,9 @@ pub(super) struct Stream {
 
     pub in_flight_recv_data: WindowSize,
 
+    /// Capacity released to the connection, but not to the stream yet
+    pub withheld_recv_capacity: WindowSize,
+
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
 
@@ -196,6 +199,7 @@ impl Stream {
             is_pending_accept: false,
             recv_flow,
             in_flight_recv_data: 0,
+            withheld_recv_capacity: 0,
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,
@@ -436,6 +440,7 @@ impl fmt::Debug for Stream {
             .h2_field_if("is_pending_accept", &self.is_pending_accept)
             .field("recv_flow", &self.recv_flow)
             .field("in_flight_recv_data", &self.in_flight_recv_data)
+            .field("withheld_recv_capacity", &self.withheld_recv_capacity)
             .h2_field_some("next_window_update", &self.next_window_update)
             .h2_field_if("is_pending_window_update", &self.is_pending_window_update)
             .h2_field_some("reset_at", &self.reset_at)

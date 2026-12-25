@@ -3145,3 +3145,214 @@ async fn poll_capacity_window_update_settings_race() {
 
     join(srv, h2).await;
 }
+
+async fn get(client: &mut client::SendRequest<Bytes>) -> h2::RecvStream {
+    let request = Request::builder()
+        .uri("https://example.com/")
+        .body(())
+        .unwrap();
+    let (response, _) = client.send_request(request, true).unwrap();
+    response.await.unwrap().into_body()
+}
+
+fn assert_too_big(result: Result<(), h2::Error>) {
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "user error: release capacity too big"
+    );
+}
+
+const WINDOW: usize = 65_535;
+const DATA: [u8; WINDOW] = [0; WINDOW];
+
+async fn send_window(srv: &mut mock::Handle, stream: u32, eos: bool) {
+    for chunk in DATA.chunks(16_384) {
+        let last = chunk.len() < 16_384;
+        let frame = frames::data(stream, chunk);
+        srv.send_frame(if last && eos { frame.eos() } else { frame })
+            .await;
+    }
+}
+
+async fn read_window(body: &mut h2::RecvStream) {
+    let mut read = 0;
+    while read < WINDOW {
+        read += body.data().await.unwrap().unwrap().len();
+    }
+    assert_eq!(read, WINDOW);
+}
+
+#[tokio::test]
+async fn withheld_stream_capacity_does_not_block_other_streams() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        for id in [1, 3] {
+            srv.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            srv.send_frame(frames::headers(id).response(200)).await;
+            send_window(&mut srv, id, id == 3).await;
+            srv.recv_frame(frames::window_update(0, WINDOW as u32))
+                .await;
+        }
+        srv.recv_frame(frames::window_update(1, WINDOW as u32))
+            .await;
+        send_window(&mut srv, 1, true).await;
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.unwrap();
+        let mut paused = conn.drive(get(&mut client)).await;
+        conn.drive(read_window(&mut paused)).await;
+        let mut credit = paused.flow_control().clone();
+        credit.release_capacity_to_connection(WINDOW).unwrap();
+        assert_eq!(credit.used_capacity(), 0);
+        assert_eq!(credit.available_capacity(), 0);
+
+        let mut live = conn.drive(get(&mut client)).await;
+        conn.drive(read_window(&mut live)).await;
+        live.flow_control().release_capacity(WINDOW).unwrap();
+        assert!(conn.drive(live.data()).await.is_none());
+
+        credit.release_capacity_to_stream(WINDOW).unwrap();
+        assert_eq!(credit.available_capacity(), WINDOW as isize);
+        conn.drive(read_window(&mut paused)).await;
+        credit.release_capacity(WINDOW).unwrap();
+        assert!(conn.drive(paused.data()).await.is_none());
+        drop((client, paused, live, credit));
+        conn.await.unwrap();
+    };
+
+    join(mock, client).await;
+}
+
+#[tokio::test]
+async fn split_release_rejects_more_than_it_holds() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        srv.send_frame(frames::data(1, &DATA[..100]).eos()).await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.unwrap();
+        let mut body = conn.drive(get(&mut client)).await;
+        assert_eq!(conn.drive(body.data()).await.unwrap().unwrap().len(), 100);
+        let mut credit = body.flow_control().clone();
+
+        assert_too_big(credit.release_capacity_to_stream(1));
+        assert_too_big(credit.release_capacity_to_connection(101));
+        credit.release_capacity_to_connection(60).unwrap();
+        assert_eq!(credit.used_capacity(), 40);
+        assert_too_big(credit.release_capacity_to_connection(41));
+        assert_too_big(credit.release_capacity(41));
+        assert_too_big(credit.release_capacity_to_stream(61));
+        credit.release_capacity(40).unwrap();
+        credit.release_capacity_to_stream(60).unwrap();
+        assert_too_big(credit.release_capacity_to_stream(1));
+        assert_too_big(credit.release_capacity_to_connection(usize::MAX));
+        assert_too_big(credit.release_capacity_to_stream(usize::MAX));
+        assert_eq!(credit.available_capacity(), WINDOW as isize);
+    };
+
+    join(mock, client).await;
+}
+
+#[tokio::test]
+async fn dropped_stream_returns_connection_capacity_once() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        send_window(&mut srv, 1, false).await;
+        srv.recv_frame(frames::window_update(0, WINDOW as u32))
+            .await;
+        srv.recv_frame(frames::reset(1).cancel()).await;
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.unwrap();
+        let mut body = conn.drive(get(&mut client)).await;
+        conn.drive(read_window(&mut body)).await;
+        body.flow_control()
+            .release_capacity_to_connection(40_000)
+            .unwrap();
+        drop((client, body));
+        conn.await.unwrap();
+    };
+
+    join(mock, client).await;
+}
+
+#[tokio::test]
+async fn release_to_stream_wakes_an_idle_connection() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+    let (idle_tx, idle_rx) = oneshot::channel();
+
+    let mock = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        send_window(&mut srv, 1, false).await;
+        srv.recv_frame(frames::window_update(0, WINDOW as u32))
+            .await;
+        for _ in 0..10 {
+            yield_once().await;
+        }
+        idle_tx.send(()).unwrap();
+        srv.recv_frame(frames::window_update(1, WINDOW as u32))
+            .await;
+        srv.send_frame(frames::data(1, "").eos()).await;
+    };
+
+    let client = async move {
+        let (mut client, conn) = client::handshake(io).await.unwrap();
+        tokio::spawn(async move { conn.await.unwrap() });
+        let mut body = get(&mut client).await;
+        read_window(&mut body).await;
+        let mut credit = body.flow_control().clone();
+        credit.release_capacity_to_connection(WINDOW).unwrap();
+        idle_rx.await.unwrap();
+        credit.release_capacity_to_stream(WINDOW).unwrap();
+        assert!(body.data().await.unwrap().unwrap().is_empty());
+    };
+
+    join(mock, client).await;
+}

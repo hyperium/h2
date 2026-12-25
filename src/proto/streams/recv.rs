@@ -520,6 +520,52 @@ impl Recv {
         // Decrement in-flight data
         stream.in_flight_recv_data -= capacity;
 
+        self.assign_stream_capacity(capacity, stream, task);
+
+        Ok(())
+    }
+
+    /// Releases capacity back to the connection only
+    pub fn release_capacity_to_connection(
+        &mut self,
+        capacity: WindowSize,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) -> Result<(), UserError> {
+        if capacity > stream.in_flight_recv_data {
+            return Err(UserError::ReleaseCapacityTooBig);
+        }
+
+        self.release_connection_capacity(capacity, task);
+        stream.in_flight_recv_data -= capacity;
+        stream.withheld_recv_capacity += capacity;
+
+        Ok(())
+    }
+
+    /// Releases withheld capacity back to the stream
+    pub fn release_capacity_to_stream(
+        &mut self,
+        capacity: WindowSize,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) -> Result<(), UserError> {
+        if capacity > stream.withheld_recv_capacity {
+            return Err(UserError::ReleaseCapacityTooBig);
+        }
+
+        stream.withheld_recv_capacity -= capacity;
+        self.assign_stream_capacity(capacity, stream, task);
+
+        Ok(())
+    }
+
+    fn assign_stream_capacity(
+        &mut self,
+        capacity: WindowSize,
+        stream: &mut store::Ptr,
+        task: &mut Option<Waker>,
+    ) {
         // Assign capacity to stream
         // TODO: proper error handling
         let _res = stream.recv_flow.assign_capacity(capacity);
@@ -533,8 +579,6 @@ impl Recv {
                 task.wake();
             }
         }
-
-        Ok(())
     }
 
     /// Release any unclaimed capacity for a closed stream.
