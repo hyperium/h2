@@ -1184,6 +1184,34 @@ async fn rst_stream_max() {
 }
 
 #[tokio::test]
+async fn rst_stream_evicted_before_flush() {
+    let (io, mut srv) = mock::new();
+    let (mut client, mut conn) = client::Builder::new()
+        .max_concurrent_reset_streams(1)
+        .handshake::<_, Bytes>(io)
+        .await
+        .unwrap();
+    conn.drive(srv.assert_client_handshake()).await;
+
+    let uri = "https://example.com/";
+    let responses = join(client.get(uri), client.get(uri));
+    for id in [1, 3] {
+        conn.drive(srv.recv_frame(frames::headers(id).request("GET", uri).eos()))
+            .await;
+        srv.send_frame(frames::headers(id).response(200)).await;
+    }
+
+    let (first, second) = conn.drive(responses).await;
+    drop(first.unwrap());
+    drop(second.unwrap());
+    srv.send_frame(frames::data(1, "in flight")).await;
+
+    conn.drive(srv.recv_frame(frames::reset(1).cancel())).await;
+    conn.drive(srv.recv_frame(frames::reset(3).cancel())).await;
+    conn.drive(srv.ping_pong([1; 8])).await;
+}
+
+#[tokio::test]
 async fn reserved_state_recv_window_update() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();

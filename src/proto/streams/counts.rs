@@ -320,7 +320,8 @@ impl Counts {
         );
 
         if stream.is_closed() {
-            if !stream.is_pending_reset_expiration() {
+            let reset_queued = stream.is_pending_send && stream.state.is_scheduled_reset();
+            if !stream.is_pending_reset_expiration() && !reset_queued {
                 stream.unlink();
             }
 
