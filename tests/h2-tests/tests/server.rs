@@ -2037,3 +2037,47 @@ async fn remote_reset_does_not_panic_connection_driver() {
         .expect("server task timed out")
         .expect("server task panicked");
 }
+
+#[tokio::test]
+async fn incomplete_header_block_tracks_frame_progress() {
+    h2_support::trace_init!();
+    let (io, mut client) = mock::new();
+    client.write_preface().await;
+    let mut srv = server::handshake(io).await.unwrap();
+
+    macro_rules! receive {
+        ($bytes:expr) => {{
+            client.send_bytes($bytes).await;
+            poll_fn(|cx| {
+                assert!(srv.poll_closed(cx).is_pending());
+                std::task::Poll::Ready(srv.incomplete_header_block())
+            })
+            .await
+        }};
+    }
+
+    assert_eq!(srv.incomplete_header_block(), None);
+    let prefix = receive!(&SETTINGS[..1]).unwrap();
+    assert_eq!(receive!(&SETTINGS[1..3]), Some(prefix));
+    assert_eq!(receive!(&SETTINGS[3..4]), None);
+    assert_eq!(receive!(&SETTINGS[4..]), None);
+
+    let headers = [0, 0, 1, 1, 1, 0, 0, 0, 1, 0x82];
+    let continuation = [0, 0, 1, 9, 0, 0, 0, 0, 1, 0x87];
+    let end_headers = [0, 0, 1, 9, 4, 0, 0, 0, 1, 0x84];
+    let next_headers = [0, 0, 3, 1, 5, 0, 0, 0, 3, 0x82, 0x87, 0x84];
+    let id = receive!(&headers[..2]).unwrap();
+    assert_ne!(id, prefix);
+    assert_eq!(receive!(&headers[2..9]), Some(id));
+    assert_eq!(receive!(&headers[9..]), Some(id));
+    assert_eq!(receive!(&continuation), Some(id));
+    assert_eq!(receive!(&end_headers[..9]), Some(id));
+
+    client.send_bytes(&end_headers[9..]).await;
+    let next = receive!(&next_headers[..10]).unwrap();
+    assert_ne!(next, id);
+    let _first = srv.accept().await.unwrap().unwrap();
+    assert_eq!(srv.incomplete_header_block(), Some(next));
+    assert_eq!(receive!(&next_headers[10..]), None);
+    let _second = srv.accept().await.unwrap().unwrap();
+}

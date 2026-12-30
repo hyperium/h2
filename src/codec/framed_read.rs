@@ -31,6 +31,7 @@ pub struct FramedRead<T> {
     inner: InnerFramedRead<T, LengthDelimitedCodec>,
 
     decoder: FrameDecoder,
+    header_block_id: u64,
 }
 
 #[derive(Debug)]
@@ -70,7 +71,24 @@ enum Continuable {
 impl<T> FramedRead<T> {
     pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
         let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
-        FramedRead { inner, decoder }
+        FramedRead {
+            inner,
+            decoder,
+            header_block_id: 0,
+        }
+    }
+
+    pub(super) fn incomplete_header_block(&self) -> Option<u64> {
+        if self.decoder.partial.is_some() {
+            return Some(self.header_block_id);
+        }
+
+        let buf = self.inner.read_buffer();
+        match buf.get(3) {
+            None if !buf.is_empty() => Some(self.header_block_id),
+            Some(&kind) if Kind::new(kind) == Kind::Headers => Some(self.header_block_id),
+            _ => None,
+        }
     }
 
     pub fn get_ref(&self) -> &T {
@@ -465,7 +483,11 @@ where
             };
 
             tracing::trace!(read.bytes = bytes.len());
-            if let Some(frame) = self.decoder.decode(bytes)? {
+            let decoded = self.decoder.decode(bytes);
+            if self.decoder.partial.is_none() {
+                self.header_block_id = self.header_block_id.wrapping_add(1);
+            }
+            if let Some(frame) = decoded? {
                 tracing::debug!(?frame, "received");
                 return Poll::Ready(Some(Ok(frame)));
             }

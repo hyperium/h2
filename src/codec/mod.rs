@@ -59,6 +59,10 @@ where
 }
 
 impl<T, B> Codec<T, B> {
+    pub(crate) fn incomplete_header_block(&self) -> Option<u64> {
+        self.inner.incomplete_header_block()
+    }
+
     /// Updates the max received frame size.
     ///
     /// The change takes effect the next time a frame is decoded. In other
