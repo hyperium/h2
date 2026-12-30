@@ -2037,3 +2037,57 @@ async fn remote_reset_does_not_panic_connection_driver() {
         .expect("server task timed out")
         .expect("server task panicked");
 }
+
+#[tokio::test]
+async fn server_empty_data_frame_allowance() {
+    h2_support::trace_init!();
+
+    for strict in [false, true] {
+        let (io, mut client) = mock::new();
+        let mut builder = server::Builder::new();
+        if strict {
+            builder.count_all_empty_data_frames(true);
+        }
+
+        let send = async move {
+            client.assert_server_handshake().await;
+            client
+                .send_frame(frames::headers(1).request("POST", "https://example.com/"))
+                .await;
+            client.send_frame(frames::data(1, "")).await;
+            for _ in 0..99 {
+                client.send_frame(frames::data(1, "x")).await;
+                client.send_frame(frames::data(1, [1, 0]).padded()).await;
+            }
+            client.send_frame(frames::data(1, "").eos()).await;
+            client.ping_pong([42; 8]).await;
+            client
+                .send_frame(frames::headers(3).request("POST", "https://example.com/"))
+                .await;
+            client.send_frame(frames::data(3, "")).await;
+            client.send_frame(frames::ping([43; 8])).await;
+            if strict {
+                client
+                    .recv_frame(frames::go_away(3).calm().data("too_many_data_frames"))
+                    .await;
+            } else {
+                client.recv_frame(frames::ping([43; 8]).pong()).await;
+            }
+        };
+
+        let receive = async move {
+            let mut srv = builder.handshake::<_, Bytes>(io).await.unwrap();
+            let result = poll_fn(|cx| srv.poll_closed(cx)).await;
+            if strict {
+                assert_eq!(
+                    result.unwrap_err().reason(),
+                    Some(Reason::ENHANCE_YOUR_CALM)
+                );
+            } else {
+                result.unwrap();
+            }
+        };
+
+        join(send, receive).await;
+    }
+}

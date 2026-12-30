@@ -263,6 +263,7 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+    count_all_empty_data_frames: bool,
 }
 
 /// Send a response back to the client
@@ -663,6 +664,7 @@ impl Builder {
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            count_all_empty_data_frames: false,
         }
     }
 
@@ -1059,10 +1061,9 @@ impl Builder {
     ///
     /// Small DATA frames consume this budget. The budget is restored when
     /// buffered frames are consumed by the application, while sufficiently
-    /// large frames may also restore budget. Each stream starts with an
-    /// allowance for one empty DATA frame without END_STREAM. Receiving
-    /// nonempty DATA for delivery restores that allowance. Additional empty
-    /// frames count toward a separate connection-wide limit.
+    /// large frames may also restore budget. Empty DATA frames without
+    /// END_STREAM have a separate connection-wide limit. See
+    /// [`count_all_empty_data_frames`](Self::count_all_empty_data_frames).
     ///
     /// When this budget is exhausted, the connection is closed with
     /// `ENHANCE_YOUR_CALM`.
@@ -1072,6 +1073,20 @@ impl Builder {
     /// updates the permitted framing overhead.
     pub fn data_frame_budget(&mut self, budget: usize) -> &mut Self {
         self.data_frame_budget = proto::DataFrameBudget::Configured(budget);
+        self
+    }
+
+    /// Counts every empty DATA frame without END_STREAM toward the
+    /// connection-wide limit when enabled.
+    ///
+    /// By default, each stream starts with an allowance for one empty DATA
+    /// frame without END_STREAM. Receiving nonempty DATA for delivery restores
+    /// that allowance. Additional empty frames count toward the limit.
+    ///
+    /// Enabling this option removes the allowance. It does not change the
+    /// limit or the [`data_frame_budget`](Self::data_frame_budget).
+    pub fn count_all_empty_data_frames(&mut self, enabled: bool) -> &mut Self {
+        self.count_all_empty_data_frames = enabled;
         self
     }
 
@@ -1541,6 +1556,7 @@ where
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
+                            count_all_empty_data_frames: self.builder.count_all_empty_data_frames,
                         },
                     );
 

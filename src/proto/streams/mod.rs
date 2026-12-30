@@ -84,6 +84,7 @@ pub struct Config {
 
     /// Connection-level budget policy for DATA framing overhead.
     pub(crate) data_frame_budget: DataFrameBudget,
+    pub(crate) count_all_empty_data_frames: bool,
 }
 
 trait DebugStructExt<'a, 'b> {
