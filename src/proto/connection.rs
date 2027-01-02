@@ -87,6 +87,7 @@ pub(crate) struct Config {
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
+    pub count_all_empty_data_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,6 +162,7 @@ where
                 remote_max_initiated,
                 local_max_error_reset_streams: config.local_error_reset_streams_max,
                 data_frame_budget: config.data_frame_budget,
+                count_all_empty_data_frames: config.count_all_empty_data_frames,
             }
         }
         let streams = Streams::new(streams_config(&config));

@@ -62,6 +62,8 @@ pub(super) struct Recv {
 
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
+
+    count_all_empty_data_frames: bool,
 }
 
 #[derive(Debug)]
@@ -130,6 +132,7 @@ impl Recv {
                 }),
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
+            count_all_empty_data_frames: config.count_all_empty_data_frames,
         }
     }
 
@@ -822,11 +825,10 @@ impl Recv {
         // message. Padding has already been accounted for and released above,
         // so there is no event to pass to the user.
         if frame.payload().is_empty() && !frame.is_end_stream() {
-            return Ok(if std::mem::take(&mut stream.allow_empty_data) {
-                DataFrameAccounting::UseEmptyDataAllowance
-            } else {
-                DataFrameAccounting::Charge
-            });
+            if !self.count_all_empty_data_frames && std::mem::take(&mut stream.allow_empty_data) {
+                return Ok(DataFrameAccounting::UseEmptyDataAllowance);
+            }
+            return Ok(DataFrameAccounting::Charge);
         }
 
         if !frame.payload().is_empty() {
@@ -1367,6 +1369,7 @@ mod tests {
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+            count_all_empty_data_frames: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();
