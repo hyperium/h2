@@ -3,7 +3,7 @@ use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use h2_support::prelude::*;
 use std::pin::Pin;
-use std::task::Context;
+use std::task::{Context, Poll};
 use std::{io, panic};
 
 #[tokio::test]
@@ -2285,4 +2285,93 @@ async fn frame_on_pending_open_stream_is_conn_error() {
 
         join(srv, client).await;
     }
+}
+
+/// Graceful GOAWAY (last-stream-id = 2^31-1) plus PING must not open a
+/// request whose HEADERS were only queued. That request fails with the
+/// remote GOAWAY error. A stream whose HEADERS were already written is
+/// left alone.
+#[tokio::test]
+async fn goaway_does_not_open_queued_streams() {
+    use tokio::sync::oneshot;
+
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+    let (opened_tx, opened_rx) = oneshot::channel();
+    let (queued_tx, queued_rx) = oneshot::channel();
+    let (goaway_tx, goaway_rx) = oneshot::channel();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/opened")
+                .eos(),
+        )
+        .await;
+        opened_tx.send(()).unwrap();
+
+        // Request is queued locally and the connection task is not polling.
+        queued_rx.await.unwrap();
+        srv.send_frame(frames::go_away(StreamId::MAX)).await;
+        srv.send_frame(frames::ping(frame::Ping::SHUTDOWN)).await;
+        goaway_tx.send(()).unwrap();
+
+        srv.recv_frame(frames::ping(frame::Ping::SHUTDOWN).pong())
+            .await;
+        // PING ACK is flushed in the same poll that would have written the
+        // queued HEADERS. Anything already buffered is visible now.
+        let next = poll_fn(|cx| match Pin::new(&mut srv).poll_next(cx) {
+            Poll::Ready(frame) => Poll::Ready(Some(frame)),
+            Poll::Pending => Poll::Ready(None),
+        })
+        .await;
+        assert!(
+            next.is_none(),
+            "unopened stream HEADERS written after GOAWAY: {:?}",
+            next
+        );
+
+        srv.send_frame(frames::headers(1).response(200).eos()).await;
+        // No server-initiated streams were processed, so last-stream-id is 0.
+        srv.recv_frame(frames::go_away(0)).await;
+        srv.recv_eof().await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+        let opened = Request::builder()
+            .uri("https://example.com/opened")
+            .body(())
+            .unwrap();
+        let (resp_opened, _) = client.send_request(opened, true).unwrap();
+        conn.drive(opened_rx).await.unwrap();
+
+        let queued = Request::builder()
+            .uri("https://example.com/queued")
+            .body(())
+            .unwrap();
+        let (resp_queued, _) = client
+            .send_request(queued, true)
+            .expect("queue request before GOAWAY is read");
+        queued_tx.send(()).unwrap();
+        goaway_rx.await.unwrap();
+
+        let err = conn
+            .drive(resp_queued)
+            .await
+            .expect_err("queued request was not sent");
+        assert!(err.is_go_away(), "{:?}", err);
+        assert!(err.is_remote(), "{:?}", err);
+        assert_eq!(err.reason(), Some(Reason::NO_ERROR), "{:?}", err);
+
+        let resp_opened = conn.drive(resp_opened).await.expect("opened stream");
+        assert_eq!(resp_opened.status(), StatusCode::OK);
+
+        drop(client);
+        conn.await.expect("client");
+    };
+
+    join(srv, client).await;
 }
