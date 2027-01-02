@@ -283,11 +283,7 @@ fn encode_str(val: &[u8], dst: &mut BytesMut) {
             dst.put_slice(&buf[1..head_len]);
 
             // Shift the header forward
-            for i in 0..huff_len {
-                let src_i = idx + 1 + (huff_len - (i + 1));
-                let dst_i = idx + head_len + (huff_len - (i + 1));
-                dst[dst_i] = dst[src_i];
-            }
+            dst.copy_within(idx + 1..idx + 1 + huff_len, idx + head_len);
 
             // Copy in the head
             for i in 0..head_len {
