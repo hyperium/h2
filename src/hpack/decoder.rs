@@ -12,6 +12,15 @@ use std::io::Cursor;
 use std::ops::ControlFlow;
 use std::str::Utf8Error;
 
+/// Room reserved in the scratch buffer when a Huffman-coded string does not
+/// fit in what is left of it.
+///
+/// Decoded values are slices of the scratch buffer, and some are kept for a
+/// while (`:path` while its request is in flight, `:authority` in the table
+/// for the connection's lifetime). Reserving a chunk lets several of them
+/// share one block, while a connection never keeps much more than a chunk.
+const SCRATCH_CHUNK: usize = 512;
+
 /// Decodes headers using HPACK
 #[derive(Debug)]
 pub struct Decoder {
@@ -158,7 +167,7 @@ impl Decoder {
             max_size_update: None,
             last_max_update: size,
             table: Table::new(size),
-            buffer: BytesMut::with_capacity(4096),
+            buffer: BytesMut::new(),
         }
     }
 
@@ -333,6 +342,13 @@ impl Decoder {
 
         let offset = (buf.position() - old_pos) as usize;
         if huff {
+            // `huffman::decode` needs room for the longest string `len` bytes
+            // can decode to. Reserving here first decides how much: a chunk
+            // that later strings can share, see `SCRATCH_CHUNK`.
+            let need = huffman::max_decoded_len(len);
+            if self.buffer.capacity() - self.buffer.len() < need {
+                self.buffer.reserve(cmp::max(need, SCRATCH_CHUNK));
+            }
             let ret = {
                 let raw = &buf.chunk()[..len];
                 huffman::decode(raw, &mut self.buffer).map(|buf| StringMarker {
@@ -894,6 +910,40 @@ mod test {
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn test_decoded_pseudo_header_does_not_share_large_scratch() {
+        let mut de = Decoder::new(4096);
+
+        // :authority (static index 1), literal with incremental indexing,
+        // Huffman-coded value: kept as is, and in the dynamic table.
+        let value = huff_encode(b"example.com");
+        let mut buf = BytesMut::new();
+        buf.extend([0b0100_0000 | 1, 0x80 | value.len() as u8]);
+        buf.extend(&value);
+
+        let mut res = vec![];
+        de.decode(&mut Cursor::new(&mut buf), |h| {
+            res.push(h);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+
+        match res[0] {
+            Header::Authority(ref v) => assert_eq!(v.as_str(), "example.com"),
+            _ => panic!(),
+        }
+        assert_eq!(de.table.size(), 32 + 10 + "example.com".len());
+
+        // The decoded value is a slice of the scratch buffer's allocation,
+        // and the table keeps it for the connection's lifetime: that
+        // allocation must be one chunk, not a large preallocated block.
+        assert!(
+            de.buffer.capacity() < SCRATCH_CHUNK,
+            "scratch buffer shares {} spare bytes with a decoded value",
+            de.buffer.capacity()
+        );
     }
 
     fn huff_encode(src: &[u8]) -> BytesMut {
