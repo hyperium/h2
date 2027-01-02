@@ -197,6 +197,12 @@ pub struct Connection<T, B: Buf> {
     connection: proto::Connection<T, Peer, B>,
 }
 
+/// Identifies one inbound header block on a particular connection.
+///
+/// See [`Connection::incomplete_header_block`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HeaderBlockId(u64);
+
 /// Builds server connections with custom configuration values.
 ///
 /// Methods can be chained in order to set the configuration values.
@@ -557,6 +563,20 @@ where
     /// This may only be called once. Calling multiple times will return `None`.
     pub fn ping_pong(&mut self) -> Option<PingPong> {
         self.connection.take_user_pings().map(PingPong::new)
+    }
+
+    /// Returns the ID of the inbound header block currently being read.
+    ///
+    /// The first bytes of a frame count provisionally until its type is known.
+    /// This returns `None` for a non-HEADERS frame outside a header block,
+    /// when idle between blocks, or after decoding END_HEADERS.
+    ///
+    /// The ID stays the same across CONTINUATION frames, even while waiting
+    /// for the next frame. If one poll finishes a block and starts another,
+    /// the new block has a different ID. Callers can use this to set a fixed
+    /// deadline per block without extending it on each read.
+    pub fn incomplete_header_block(&self) -> Option<HeaderBlockId> {
+        self.connection.incomplete_header_block().map(HeaderBlockId)
     }
 
     /// Checks if there are any streams

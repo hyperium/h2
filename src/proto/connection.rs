@@ -305,6 +305,13 @@ where
         }
     }
 
+    pub(crate) fn incomplete_header_block(&self) -> Option<u64> {
+        match self.inner.state {
+            State::Open => self.codec.incomplete_header_block(),
+            _ => None,
+        }
+    }
+
     /// Checks if there are any streams
     pub fn has_streams(&self) -> bool {
         self.inner.streams.has_streams()
